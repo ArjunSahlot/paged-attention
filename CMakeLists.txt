@@ -13,6 +13,10 @@ set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wall -Wextra -Wpedantic -Wshadow -Wconv
 add_executable(test_attention_cpu tests/test_attention_cpu.cpp src/attention_cpu.cpp)
 target_include_directories(test_attention_cpu PRIVATE src)
 
+# Test for KV-cache block allocation
+add_executable(test_block_manager tests/test_block_manager.cpp src/block_manager.cpp)
+target_include_directories(test_block_manager PRIVATE src)
+
 # Test for the GPU attention, checked against the CPU one
 add_executable(test_attention_gpu tests/test_attention_gpu.cu src/attention_gpu.cu src/attention_cpu.cpp)
 target_include_directories(test_attention_gpu PRIVATE src)

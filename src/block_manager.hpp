@@ -1,26 +1,34 @@
 #pragma once
 
+#include <cstddef>
 #include <vector>
 
-// API for managing kv cache blocks in memory, a 'half' of the paged attention mechanism
-// token t lives in slot s which is in block s/B in position s%B
+// Manages the physical blocks of a KV cache.
 class BlockManager {
 public:
     BlockManager(int num_blocks, int block_size);
 
-    int add_request(); // returns block id
-    int append_token(int req); // returns slot
+    // Reserves the first block and returns a new request ID, or -1 if the pool is full.
+    int add_request();
+
+    // Returns the physical token slot, or -1 if the request needs a block and the pool is full.
+    // Operations on unknown or freed request IDs throw std::out_of_range.
+    int append_token(int req);
     void free_request(int req);
 
     int seq_len(int req) const;
-
     const std::vector<int> &block_table(int req) const;
-
     int num_free_blocks() const;
 
 private:
+    struct Request {
+        std::vector<int> blocks; // Empty only after the request has been freed.
+        int length = 0;
+    };
+
+    std::size_t active_request_index(int req) const;
+
     int block_size;
-    std::vector<int> free_blocks; // ids of unused blocks
-    std::vector<std::vector<int> > tables; // tables[req] = block ids it owns
-    std::vector<int> lens; // lens[req] = tokens stored
+    std::vector<int> free_blocks;
+    std::vector<Request> requests; // Indexed by request ID.
 };
