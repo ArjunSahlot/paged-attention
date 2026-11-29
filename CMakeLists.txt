@@ -18,7 +18,7 @@ add_executable(test_attention_gpu tests/test_attention_gpu.cu src/attention_gpu.
 target_include_directories(test_attention_gpu PRIVATE src)
 
 # Times the contiguous kernel against the paged kernel, prints csv
-add_executable(bench_attention bench/bench_attention.cu src/attention_gpu.cu src/paged_attention.cu)
+add_executable(bench_attention bench/bench_attention.cu src/attention_gpu.cu src/paged_attention.cu src/attention_cpu.cpp)
 target_include_directories(bench_attention PRIVATE src)
 
 # Simulates a server with fake requests: how many fit at once with each block size, prints csv
