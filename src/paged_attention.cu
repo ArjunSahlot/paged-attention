@@ -85,6 +85,7 @@ __global__ void paged_attention_kernel(const float *q, const float *k_pool, cons
     }
 
     // sum reduction
+    __syncthreads();
     for (int stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
         if (threadIdx.x < stride) {
             reduction[threadIdx.x] += reduction[threadIdx.x + stride];
@@ -99,7 +100,7 @@ __global__ void paged_attention_kernel(const float *q, const float *k_pool, cons
     __syncthreads();
 
     // blend the attention
-    for (int d = threadIdx.x; d < len; d += blockDim.x) {
+    for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
         float acc = 0;
         for (int t = 0; t < len; t++) {
             acc += scores[t] * kv_row(v_pool, table, t, block_size, num_heads, h, head_dim)[d];

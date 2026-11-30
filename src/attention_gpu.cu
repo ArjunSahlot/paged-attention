@@ -56,6 +56,7 @@ __global__ void attention_kernel(const float *q, const float *k_cache, const flo
     }
 
     // sum reduction
+    __syncthreads();
     for (int stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
         if (threadIdx.x < stride) {
             reduction[threadIdx.x] += reduction[threadIdx.x + stride];
