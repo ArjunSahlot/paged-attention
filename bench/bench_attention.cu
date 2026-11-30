@@ -6,6 +6,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <vector>
+#include <algorithm>
+#include <numeric>
+#include <random>
 
 using namespace std;
 
@@ -85,8 +88,45 @@ float time_cpu(int batch_size, int seq_len) {
 
 // k_pool, v_pool: [batch_size * seq_len][H][D], each request's blocks scattered in random order
 float time_paged(int batch_size, int seq_len, int block_size) {
-    // TODO: same as time_contiguous plus shuffled block_tables, time paged_attention_gpu
-    return 0;
+    size_t kv_bytes = (size_t)batch_size * seq_len * H * D * sizeof(float);
+    size_t q_bytes = (size_t)batch_size * H * D * sizeof(float);
+
+    float *k, *v, *q, *out;
+    check(cudaMalloc(&k, kv_bytes));
+    check(cudaMalloc(&v, kv_bytes));
+    check(cudaMalloc(&q, q_bytes));
+    check(cudaMalloc(&out, q_bytes));
+    check(cudaMemset(k, 0, kv_bytes));
+    check(cudaMemset(v, 0, kv_bytes));
+    check(cudaMemset(q, 0, q_bytes));
+
+    // Every block in the pool, shuffled, then dealt out: request r gets tables[r*max_blocks .. +max_blocks)
+    int max_blocks = seq_len / block_size;
+    vector<int> tables(batch_size * max_blocks);
+    for (int i = 0; i < tables.size(); i++) {
+        tables[i] = i;
+    }
+    mt19937 rng(0);
+    shuffle(tables.begin(), tables.end(), rng);
+
+    vector<int> seq_lens(batch_size, seq_len);
+    int *lens_ptr, *tables_ptr;
+    check(cudaMalloc(&lens_ptr, seq_lens.size() * sizeof(int)));
+    check(cudaMalloc(&tables_ptr, tables.size() * sizeof(int)));
+    check(cudaMemcpy(lens_ptr, seq_lens.data(), seq_lens.size() * sizeof(int), cudaMemcpyHostToDevice));
+    check(cudaMemcpy(tables_ptr, tables.data(), tables.size() * sizeof(int), cudaMemcpyHostToDevice));
+
+    float ms = time_ms([&] {
+        paged_attention_gpu(q, k, v, tables_ptr, lens_ptr, out, batch_size, max_blocks, block_size, H, D);
+    });
+
+    cudaFree(k);
+    cudaFree(v);
+    cudaFree(q);
+    cudaFree(out);
+    cudaFree(lens_ptr);
+    cudaFree(tables_ptr);
+    return ms;
 }
 
 // gb_per_s = bytes of k and v read / time
