@@ -31,11 +31,16 @@ visualizer/     browser visualizer (stretch)
 ## checklist
 
 - [x] 1. cpu attention
-- [ ] 2. gpu attention, naive kv (partially done)
-- [ ] 3. block manager + randomized tests
-- [ ] 4. paged attention kernel, matches cpu (proposal core done here)
+- [ ] 2. gpu attention, naive kv (correct, but 1 thread per block -> ~20 of 672 gb/s, needs parallelizing)
+- [x] 3. block manager + tests
+- [ ] 4. paged attention + write kernel (write done), test matches cpu (proposal core done here) <- next
+- [ ] 5. benchmarks
+  - [x] kernel bench: cpu + contiguous rows (bench_attention)
+  - [ ] paged rows: time_paged (needs 4)
+  - [ ] memory sim: make_requests + simulate (bench_memory)
+  - [ ] plots: ms + gb/s vs block size, users served + % wasted vs block size
+- [ ] 6. slides + report
 - [ ] stretch: faster kernel (close to parity with vllm?)
-- [ ] 6. benchmarks: paged vs contiguous, block sizes 8–128, ms + gb/s
 - [ ] stretch: side-by-side memory map visualizer (browser)
 - [ ] stretch: real small model (qwen2.5-0.5b / tinyllama / qwen3-0.6b?) in pytorch, calls our kernel via torch extension
 
