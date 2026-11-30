@@ -1,0 +1,11 @@
+Checks: >-
+  -*,
+  clang-analyzer-core.*,
+  clang-analyzer-cplusplus.*,
+  bugprone-integer-division,
+  bugprone-narrowing-conversions,
+  bugprone-sizeof-expression,
+  google-readability-casting,
+  modernize-use-nullptr
+WarningsAsErrors: ''
+HeaderFilterRegex: '(^|/)src/'
