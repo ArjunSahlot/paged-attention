@@ -53,29 +53,53 @@ __global__ void paged_attention_kernel(const float *q, const float *k_pool, cons
     const float *q_row = q + (r * num_heads + h) * head_dim;
     float *out_row = out + (r * num_heads + h) * head_dim;
 
-    extern __shared__ float scores[];
+    extern __shared__ float shared[];
+    float *reduction = shared;
+    float *scores = shared + blockDim.x;
     const auto head_dimf = static_cast<float>(head_dim);
     const float norm = 1.0f / sqrtf(head_dimf);
 
     // attention scores calc
-    float m = -INFINITY;
-    for (int t = 0; t < len; t++) {
+    reduction[threadIdx.x] = -INFINITY;
+    for (int t = threadIdx.x; t < len; t += blockDim.x) {
         scores[t] = norm * dot(q_row, kv_row(k_pool, table, t, block_size, num_heads, h, head_dim), head_dim);
-        m = fmaxf(m, scores[t]);
+        reduction[threadIdx.x] = fmaxf(reduction[threadIdx.x], scores[t]);
     }
+
+    // max reduction
+    __syncthreads();
+    for (int stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
+        if (threadIdx.x < stride) {
+            reduction[threadIdx.x] = fmaxf(reduction[threadIdx.x], reduction[threadIdx.x + stride]);
+        }
+        __syncthreads();
+    }
+    float m = reduction[0];  // max reduction result
+    __syncthreads();
 
     // softmax
-    float sum = 0;
-    for (int t = 0; t < len; t++) {
+    reduction[threadIdx.x] = 0;
+    for (int t = threadIdx.x; t < len; t += blockDim.x) {
         scores[t] = expf(scores[t] - m);
-        sum += scores[t];
-    }
-    for (int t = 0; t < len; t++) {
-        scores[t] /= sum;
+        reduction[threadIdx.x] += scores[t];
     }
 
+    // sum reduction
+    for (int stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
+        if (threadIdx.x < stride) {
+            reduction[threadIdx.x] += reduction[threadIdx.x + stride];
+        }
+        __syncthreads();
+    }
+    float sum = reduction[0];  // sum reduction result
+
+    for (int t = threadIdx.x; t < len; t += blockDim.x) {
+        scores[t] /= sum;
+    }
+    __syncthreads();
+
     // blend the attention
-    for (int d = 0; d < head_dim; d++) {
+    for (int d = threadIdx.x; d < len; d += blockDim.x) {
         float acc = 0;
         for (int t = 0; t < len; t++) {
             acc += scores[t] * kv_row(v_pool, table, t, block_size, num_heads, h, head_dim)[d];
@@ -87,8 +111,8 @@ __global__ void paged_attention_kernel(const float *q, const float *k_pool, cons
 void paged_attention_gpu(const float *q, const float *k_pool, const float *v_pool, const int *block_tables, const int *seq_lens,
                          float *out, int batch_size, int max_blocks_per_seq, int block_size, int num_heads, int head_dim) {
     dim3 grid(num_heads, batch_size);
-    int threads = 1;
-    size_t shared_bytes = (size_t)max_blocks_per_seq * block_size * sizeof(float); // size of scores[]
+    int threads = 128;
+    size_t shared_bytes = (static_cast<size_t>(threads) + max_blocks_per_seq * block_size) * sizeof(float);
     paged_attention_kernel<<<grid, threads, shared_bytes>>>(q, k_pool, v_pool, block_tables, seq_lens, out,
                                                             max_blocks_per_seq, block_size, num_heads, head_dim);
 }

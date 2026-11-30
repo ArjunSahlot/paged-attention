@@ -83,7 +83,7 @@ __global__ void attention_kernel(const float *q, const float *k_cache, const flo
 void attention_gpu(const float *q, const float *k_cache, const float *v_cache, const int *seq_lens, float *out,
                    int num_seqs, int max_seq_len, int num_heads, int head_dim) {
     dim3 grid(num_heads, num_seqs);
-    int threads = 128; // power of two: the reductions halve the stride each step
+    int threads = 128;
     size_t shared_bytes = (static_cast<size_t>(threads) + max_seq_len) * sizeof(float);
     attention_kernel<<<grid, threads, shared_bytes>>>(q, k_cache, v_cache, seq_lens, out, max_seq_len, num_heads,
                                                       head_dim);
