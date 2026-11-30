@@ -17,8 +17,12 @@ target_include_directories(test_attention_cpu PRIVATE src)
 add_executable(test_block_manager tests/test_block_manager.cpp src/block_manager.cpp)
 target_include_directories(test_block_manager PRIVATE src)
 
-# Test for the GPU attention, checked against the CPU one
-add_executable(test_attention_gpu tests/test_attention_gpu.cu src/attention_gpu.cu src/attention_cpu.cpp)
+# Tests for contiguous GPU attention and paged KV-cache writes
+add_executable(test_attention_gpu
+    tests/test_attention_gpu.cu
+    src/attention_gpu.cu
+    src/attention_cpu.cpp
+    src/paged_attention.cu)
 target_include_directories(test_attention_gpu PRIVATE src)
 
 # Times the contiguous kernel against the paged kernel, prints csv
