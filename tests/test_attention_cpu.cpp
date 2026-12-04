@@ -1,65 +1,64 @@
 #include "attention_cpu.hpp"
+#include "test_support.hpp"
 
-#include <cmath>
-#include <cstdio>
+#include <algorithm>
 #include <random>
-#include <vector>
 
-using namespace std;
-
-static int failures = 0;
-
-// Prints ok/FAIL. Fails if any got[i] is more than 1e-5 away from want[i] (NaN fails too).
-static void expect_close(const char *name, const float *got, const float *want, int n) {
-    for (int i = 0; i < n; i++) {
-        if (!(fabs(got[i] - want[i]) <= 1e-5f)) {
-            printf("FAIL %s: index %d got %f want %f\n", name, i, got[i], want[i]);
-            failures++;
-            return;
-        }
-    }
-    printf("ok   %s\n", name);
-}
-
-// Small enough to do on paper. head_dim = 4, so scale = 0.5.
-// scores = 0.5 * [2, 0, 1] = [1, 0, 0.5] -> softmax -> [0.5065, 0.1863, 0.3072].
-// Each v is one-hot, so out is just those three weights.
-static void test_hand_example() {
-    float q[] = {1, 1, 0, 0};
-    float k[] = {
+static bool test_hand_calculated_attention() {
+    constexpr int num_tokens = 3;
+    constexpr int num_heads = 1;
+    constexpr int head_dim = 4;
+    const float query[] = {1, 1, 0, 0};
+    const float keys[] = {
         1, 1, 0, 0,
         0, 0, 1, 1,
         1, 0, 0, 0
     };
-    float v[] = {
+    const float values[] = {
         1, 0, 0, 0,
         0, 1, 0, 0,
         0, 0, 1, 0
     };
-    float want[] = {0.506480f, 0.186324f, 0.307196f, 0.0f};
-    float out[4];
-    attention_cpu(q, k, v, out, 3, 1, 4);
-    expect_close("hand example", out, want, 4);
+    // The one-hot values place softmax([1, 0, 0.5]) in the first three outputs.
+    const std::vector<float> expected{0.506480f, 0.186324f, 0.307196f, 0.0f};
+    std::vector<float> output(head_dim);
+
+    attention_cpu(query, keys, values, output.data(), num_tokens, num_heads, head_dim);
+
+    return test::expect_close("hand-calculated attention", output, expected);
 }
 
-// Token 7's key is 100 * q, so its score is ~250 and it takes ~all the weight: out = v[7].
-// exp(250) overflows a float, so this only passes if the max is subtracted before exp.
-static void test_big_score() {
-    const int S = 20, H = 2, D = 64, winner = 7;
-    mt19937 rng(0);
-    uniform_real_distribution<float> dist(-1, 1);
-    vector<float> q(H * D), k(S * H * D), v(S * H * D), out(H * D);
-    for (float &x: q) x = dist(rng);
-    for (float &x: k) x = dist(rng);
-    for (float &x: v) x = dist(rng);
-    for (int i = 0; i < H * D; i++) k[winner * H * D + i] = 100 * q[i];
+static bool test_softmax_with_large_scores() {
+    constexpr int num_tokens = 20;
+    constexpr int num_heads = 2;
+    constexpr int head_dim = 64;
+    constexpr int elements_per_token = num_heads * head_dim;
+    constexpr int dominant_token = 7;
+    constexpr int dominant_offset = dominant_token * elements_per_token;
+    std::mt19937 rng(0);
+    std::uniform_real_distribution<float> distribution(-1.0f, 1.0f);
+    const auto random_value = [&] { return distribution(rng); };
+    std::vector<float> query(elements_per_token);
+    std::vector<float> keys(num_tokens * elements_per_token);
+    std::vector<float> values(keys.size());
+    std::generate(query.begin(), query.end(), random_value);
+    std::generate(keys.begin(), keys.end(), random_value);
+    std::generate(values.begin(), values.end(), random_value);
 
-    attention_cpu(q.data(), k.data(), v.data(), out.data(), S, H, D);
-    expect_close("big score", out.data(), &v[winner * H * D], H * D);
+    // The dominant score would overflow exp() without subtracting the maximum first.
+    std::transform(query.begin(), query.end(), keys.begin() + dominant_offset,
+                   [](float value) { return 100.0f * value; });
+    const auto dominant_value = values.begin() + dominant_offset;
+    const std::vector<float> expected(dominant_value, dominant_value + elements_per_token);
+    std::vector<float> output(elements_per_token);
+
+    attention_cpu(query.data(), keys.data(), values.data(), output.data(), num_tokens, num_heads, head_dim);
+
+    return test::expect_close("softmax with large scores", output, expected);
 }
 
 int main() {
-    test_hand_example();
-    test_big_score();
-    return failures == 0 ? 0 : 1;
+    const bool hand_calculation_ok = test_hand_calculated_attention();
+    const bool large_scores_ok = test_softmax_with_large_scores();
+    return hand_calculation_ok && large_scores_ok ? EXIT_SUCCESS : EXIT_FAILURE;
 }
