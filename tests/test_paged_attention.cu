@@ -70,8 +70,8 @@ int main() {
         for (int s = 0; s < S; s++) {
             if (t >= lens[s]) continue;
             slots.push_back(bm.append_token(ids[s]));
-            kb.insert(kb.end(), &k[s][t * row], &k[s][(t + 1) * row]);
-            vb.insert(vb.end(), &v[s][t * row], &v[s][(t + 1) * row]);
+            kb.insert(kb.end(), k[s].begin() + t * row, k[s].begin() + (t + 1) * row);
+            vb.insert(vb.end(), v[s].begin() + t * row, v[s].begin() + (t + 1) * row);
         }
         int n = slots.size();
         check(cudaMemcpy(k_new, kb.data(), kb.size() * sizeof(float), cudaMemcpyHostToDevice));
