@@ -19,6 +19,13 @@ static void check(cudaError_t err) {
     }
 }
 
+static void expect(bool condition, const char *message) {
+    if (!condition) {
+        fprintf(stderr, "FAIL: %s\n", message);
+        exit(EXIT_FAILURE);
+    }
+}
+
 template<typename T>
 static T *to_gpu(const vector<T> &x) {
     T *dev;
@@ -27,7 +34,7 @@ static T *to_gpu(const vector<T> &x) {
     return dev;
 }
 
-int main() {
+static bool test_interleaved_blocks() {
     const int H = 4, D = 64, B = 16;
     vector<int> lens = {1, 300, 129, 77, 256, 16}; // 1 token, exactly one block, partial last blocks
     const int S = lens.size();
@@ -128,5 +135,100 @@ int main() {
     cudaFree(tables_d);
     cudaFree(lens_d);
     cudaFree(out_d);
-    return bad == 0 ? 0 : 1;
+    return bad == 0;
+}
+
+static bool test_block_reuse() {
+    constexpr int block_size = 2, num_blocks = 3, max_blocks = 2;
+    constexpr int num_heads = 1, head_dim = 1, batch_size = 2;
+    BlockManager bm(num_blocks, block_size);
+    const int continuing = bm.add_request();
+    const int retiring = bm.add_request();
+    expect(continuing >= 0 && retiring >= 0, "initial requests fit in the pool");
+
+    const vector<float> continuing_k{0.0f, 1.0f, 2.0f};
+    const vector<float> continuing_v{1.0f, 4.0f, 9.0f};
+    const vector<float> replacement_k{-1.0f};
+    const vector<float> replacement_v{-8.0f};
+    const vector<float> empty_pool(num_blocks * block_size, NAN);
+    float *k_pool = to_gpu(empty_pool);
+    float *v_pool = to_gpu(empty_pool);
+
+    const auto write_step = [&](const vector<int> &slots, const vector<float> &keys, const vector<float> &values) {
+        for (int slot : slots) {
+            expect(slot >= 0 && slot < num_blocks * block_size, "append returned a valid slot");
+        }
+        int *slots_d = to_gpu(slots);
+        float *keys_d = to_gpu(keys);
+        float *values_d = to_gpu(values);
+        write_kv_gpu(keys_d, values_d, slots_d, k_pool, v_pool, static_cast<int>(slots.size()), num_heads, head_dim);
+        check(cudaGetLastError());
+        check(cudaDeviceSynchronize());
+        check(cudaFree(slots_d));
+        check(cudaFree(keys_d));
+        check(cudaFree(values_d));
+    };
+
+    const int retiring_first_slot = bm.append_token(retiring);
+    write_step({bm.append_token(continuing), retiring_first_slot},
+               {continuing_k[0], 32.0f}, {continuing_v[0], 40.0f});
+    write_step({bm.append_token(continuing), bm.append_token(retiring)},
+               {continuing_k[1], 32.0f}, {continuing_v[1], 50.0f});
+    write_step({bm.append_token(continuing)}, {continuing_k[2]}, {continuing_v[2]});
+
+    bm.free_request(retiring);
+    const int replacement = bm.add_request();
+    expect(replacement >= 0, "replacement request fits after retirement");
+    const int reused_slot = bm.append_token(replacement);
+    expect(reused_slot == retiring_first_slot, "replacement uses the retired request's block");
+    // The second slot still holds the retired request's high-scoring key and distinct value.
+    write_step({reused_slot}, replacement_k, replacement_v);
+
+    const auto &continuing_blocks = bm.block_table(continuing);
+    const auto &replacement_blocks = bm.block_table(replacement);
+    expect(continuing_blocks.size() == 2 && replacement_blocks.size() == 1,
+           "expected two continuing blocks and one reused block");
+    const vector<int> tables{continuing_blocks[0], continuing_blocks[1], replacement_blocks[0], -1};
+    const vector<int> lens{bm.seq_len(continuing), bm.seq_len(replacement)};
+    expect(lens[0] == 3 && lens[1] == 1, "request lengths after block reuse");
+    const vector<float> q{1.0f, 1.0f};
+
+    int *tables_d = to_gpu(tables);
+    int *lens_d = to_gpu(lens);
+    float *q_d = to_gpu(q);
+    float *out_d;
+    check(cudaMalloc(&out_d, batch_size * sizeof(float)));
+    paged_attention_gpu(q_d, k_pool, v_pool, tables_d, lens_d, out_d, batch_size, max_blocks, block_size,
+                        num_heads, head_dim);
+    check(cudaGetLastError());
+    check(cudaDeviceSynchronize());
+
+    float got[batch_size], want[batch_size];
+    check(cudaMemcpy(got, out_d, sizeof(got), cudaMemcpyDeviceToHost));
+    attention_cpu(&q[0], continuing_k.data(), continuing_v.data(), &want[0], lens[0], num_heads, head_dim);
+    attention_cpu(&q[1], replacement_k.data(), replacement_v.data(), &want[1], lens[1], num_heads, head_dim);
+
+    check(cudaFree(tables_d));
+    check(cudaFree(lens_d));
+    check(cudaFree(q_d));
+    check(cudaFree(out_d));
+    check(cudaFree(k_pool));
+    check(cudaFree(v_pool));
+
+    const char *requests[batch_size] = {"continuing", "replacement"};
+    bool ok = true;
+    for (int r = 0; r < batch_size; ++r) {
+        if (!(fabs(got[r] - want[r]) <= 1e-5f)) {
+            fprintf(stderr, "FAIL after block reuse for %s request: got %g want %g\n", requests[r], got[r], want[r]);
+            ok = false;
+        }
+    }
+    if (ok) puts("ok   paged gpu matches cpu after block reuse");
+    return ok;
+}
+
+int main() {
+    const bool interleaved_ok = test_interleaved_blocks();
+    const bool reuse_ok = test_block_reuse();
+    return interleaved_ok && reuse_ok ? EXIT_SUCCESS : EXIT_FAILURE;
 }
