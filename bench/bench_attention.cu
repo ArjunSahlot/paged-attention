@@ -2,149 +2,234 @@
 #include "attention_gpu.hpp"
 #include "paged_attention.hpp"
 
+#include "../tests/cuda_test_support.cuh"
+
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
-#include <vector>
-#include <algorithm>
 #include <numeric>
 #include <random>
+#include <vector>
 
-using namespace std;
+namespace {
 
-const int H = 32, D = 128, REPS = 10;
+using test::check_cuda;
+using test::DeviceBuffer;
 
-void check(cudaError_t err) {
-    if (err != cudaSuccess) {
-        printf("CUDA error: %s\n", cudaGetErrorString(err));
-        exit(1);
+constexpr int num_heads = 32;
+constexpr int head_dim = 128;
+constexpr std::size_t elements_per_token = num_heads * head_dim;
+constexpr int repetitions = 10;
+constexpr float output_tolerance = 1e-5f;
+
+struct RequestCache {
+    std::vector<float> keys;
+    std::vector<float> values;
+};
+
+struct Workload {
+    std::vector<int> sequence_lengths;
+    std::vector<float> queries;
+    std::vector<RequestCache> caches;
+
+    int batch_size() const { return static_cast<int>(sequence_lengths.size()); }
+    int max_length() const { return *std::max_element(sequence_lengths.begin(), sequence_lengths.end()); }
+    std::size_t total_tokens() const {
+        return std::accumulate(sequence_lengths.begin(), sequence_lengths.end(), std::size_t{0});
     }
+};
+
+Workload make_workload(const std::vector<int> &sequence_lengths) {
+    Workload workload;
+    workload.sequence_lengths = sequence_lengths;
+    workload.queries.resize(sequence_lengths.size() * elements_per_token);
+    workload.caches.resize(sequence_lengths.size());
+
+    std::mt19937 rng(0);
+    std::uniform_real_distribution<float> distribution(-1.0f, 1.0f);
+    const auto random_value = [&] { return distribution(rng); };
+    std::generate(workload.queries.begin(), workload.queries.end(), random_value);
+    for (std::size_t request = 0; request < sequence_lengths.size(); ++request) {
+        auto &cache = workload.caches[request];
+        cache.keys.resize(sequence_lengths[request] * elements_per_token);
+        cache.values.resize(cache.keys.size());
+        std::generate(cache.keys.begin(), cache.keys.end(), random_value);
+        std::generate(cache.values.begin(), cache.values.end(), random_value);
+    }
+    return workload;
 }
 
-// Average ms per call of run(), after one warmup call
-template<class F>
-float time_ms(F run) {
-    run();
+struct DeviceBatch {
+    explicit DeviceBatch(const Workload &workload)
+        : queries(workload.queries), lengths(workload.sequence_lengths), output(workload.queries.size()) {}
+
+    DeviceBuffer<float> queries;
+    DeviceBuffer<int> lengths;
+    DeviceBuffer<float> output;
+};
+
+void poison_buffer(float *device, std::size_t elements) {
+    // All bits set is a NaN in FP32, so reading padding or omitting an output fails validation.
+    check_cuda(cudaMemset(device, 0xff, elements * sizeof(float)), "initialize GPU padding");
+}
+
+void upload_cache_slice(const RequestCache &cache, std::size_t host_offset, std::size_t count,
+                        float *device_keys, float *device_values) {
+    check_cuda(cudaMemcpy(device_keys, cache.keys.data() + host_offset, count * sizeof(float), cudaMemcpyHostToDevice),
+               "upload key cache");
+    check_cuda(cudaMemcpy(device_values, cache.values.data() + host_offset, count * sizeof(float), cudaMemcpyHostToDevice),
+               "upload value cache");
+}
+
+struct Measurement {
+    float milliseconds;
+    float max_abs_error;
+};
+
+template <typename Launch>
+Measurement check_and_time_gpu(Launch launch, DeviceBatch &device, const std::vector<float> &expected,
+                               const char *kernel, int block_size) {
+    poison_buffer(device.output.data(), expected.size());
+    launch();
+    test::finish_kernel(kernel);
+    const auto actual = device.output.download();
+    float max_abs_error = 0;
+    for (std::size_t element = 0; element < expected.size(); ++element) {
+        const float error = std::fabs(actual[element] - expected[element]);
+        if (!(error <= output_tolerance)) {
+            std::fprintf(stderr, "%s (block size %d) failed CPU check at element %zu: got %g, expected %g\n",
+                         kernel, block_size, element, actual[element], expected[element]);
+            std::exit(EXIT_FAILURE);
+        }
+        max_abs_error = std::max(max_abs_error, error);
+    }
 
     cudaEvent_t start, stop;
-    check(cudaEventCreate(&start));
-    check(cudaEventCreate(&stop));
+    check_cuda(cudaEventCreate(&start), "create start event");
+    check_cuda(cudaEventCreate(&stop), "create stop event");
+    check_cuda(cudaEventRecord(start), "record start event");
+    for (int repetition = 0; repetition < repetitions; ++repetition) launch();
+    check_cuda(cudaEventRecord(stop), "record stop event");
+    check_cuda(cudaEventSynchronize(stop), kernel);
+    check_cuda(cudaGetLastError(), kernel);
 
-    check(cudaEventRecord(start));
-    for (int i = 0; i < REPS; i++) run();
-    check(cudaEventRecord(stop));
-    check(cudaEventSynchronize(stop));
-    check(cudaGetLastError());
-
-    float ms;
-    check(cudaEventElapsedTime(&ms, start, stop));
-
-    check(cudaEventDestroy(start));
-    check(cudaEventDestroy(stop));
-    return ms / REPS;
+    float milliseconds;
+    check_cuda(cudaEventElapsedTime(&milliseconds, start, stop), "measure kernel time");
+    check_cuda(cudaEventDestroy(start), "destroy start event");
+    check_cuda(cudaEventDestroy(stop), "destroy stop event");
+    return {milliseconds / repetitions, max_abs_error};
 }
 
-// k, v: [batch_size][seq_len][H][D]
-float time_contiguous(int batch_size, int seq_len) {
-    size_t kv_bytes = (size_t)batch_size * seq_len * H * D * sizeof(float);
-    size_t q_bytes = (size_t)batch_size * H * D * sizeof(float);
+Measurement time_contiguous(const Workload &workload, DeviceBatch &device, const std::vector<float> &expected) {
+    const int max_length = workload.max_length();
+    const std::size_t request_stride = max_length * elements_per_token;
+    const std::size_t cache_elements = workload.caches.size() * request_stride;
+    DeviceBuffer<float> keys(cache_elements), values(cache_elements);
+    poison_buffer(keys.data(), cache_elements);
+    poison_buffer(values.data(), cache_elements);
 
-    float *k, *v, *q, *out;
-    check(cudaMalloc(&k, kv_bytes));
-    check(cudaMalloc(&v, kv_bytes));
-    check(cudaMalloc(&q, q_bytes));
-    check(cudaMalloc(&out, q_bytes));
-    check(cudaMemset(k, 0, kv_bytes));
-    check(cudaMemset(v, 0, kv_bytes));
-    check(cudaMemset(q, 0, q_bytes));
-
-    vector<int> seq_lens(batch_size, seq_len);
-    int *ptr;
-    check(cudaMalloc(&ptr, seq_lens.size() * sizeof(int)));
-    check(cudaMemcpy(ptr, seq_lens.data(), seq_lens.size() * sizeof(int), cudaMemcpyHostToDevice));
-
-    float ms = time_ms([&] { attention_gpu(q, k, v, ptr, out, batch_size, seq_len, H, D); });
-
-    cudaFree(k);
-    cudaFree(v);
-    cudaFree(q);
-    cudaFree(out);
-    cudaFree(ptr);
-    return ms;
-}
-
-// CPU does it one req at a time
-float time_cpu(int batch_size, int seq_len) {
-    size_t chunk = (size_t)seq_len * H * D;
-    vector<float> k(batch_size*chunk), v(batch_size*chunk), q(batch_size*H*D), out(batch_size*H*D);
-
-    auto start = chrono::steady_clock::now();
-    for (int r = 0; r < batch_size; r++) {
-        attention_cpu(&q[r*H*D], &k[r*chunk], &v[r*chunk], &out[r*H*D], seq_len, H, D);
+    for (std::size_t request = 0; request < workload.caches.size(); ++request) {
+        const auto &cache = workload.caches[request];
+        const std::size_t offset = request * request_stride;
+        upload_cache_slice(cache, 0, cache.keys.size(), keys.data() + offset, values.data() + offset);
     }
-    auto stop = chrono::steady_clock::now();
-    return chrono::duration<float, milli>(stop - start).count();
+
+    const auto launch = [&] {
+        attention_gpu(device.queries.data(), keys.data(), values.data(), device.lengths.data(), device.output.data(),
+                      workload.batch_size(), max_length, num_heads, head_dim);
+    };
+    return check_and_time_gpu(launch, device, expected, "contiguous", max_length);
 }
 
-// k_pool, v_pool: [batch_size * seq_len][H][D], each request's blocks scattered in random order
-float time_paged(int batch_size, int seq_len, int block_size) {
-    size_t kv_bytes = (size_t)batch_size * seq_len * H * D * sizeof(float);
-    size_t q_bytes = (size_t)batch_size * H * D * sizeof(float);
-
-    float *k, *v, *q, *out;
-    check(cudaMalloc(&k, kv_bytes));
-    check(cudaMalloc(&v, kv_bytes));
-    check(cudaMalloc(&q, q_bytes));
-    check(cudaMalloc(&out, q_bytes));
-    check(cudaMemset(k, 0, kv_bytes));
-    check(cudaMemset(v, 0, kv_bytes));
-    check(cudaMemset(q, 0, q_bytes));
-
-    // Every block in the pool, shuffled, then dealt out: request r gets tables[r*max_blocks .. +max_blocks)
-    int max_blocks = seq_len / block_size;
-    vector<int> tables(batch_size * max_blocks);
-    for (int i = 0; i < tables.size(); i++) {
-        tables[i] = i;
-    }
-    mt19937 rng(0);
-    shuffle(tables.begin(), tables.end(), rng);
-
-    vector<int> seq_lens(batch_size, seq_len);
-    int *lens_ptr, *tables_ptr;
-    check(cudaMalloc(&lens_ptr, seq_lens.size() * sizeof(int)));
-    check(cudaMalloc(&tables_ptr, tables.size() * sizeof(int)));
-    check(cudaMemcpy(lens_ptr, seq_lens.data(), seq_lens.size() * sizeof(int), cudaMemcpyHostToDevice));
-    check(cudaMemcpy(tables_ptr, tables.data(), tables.size() * sizeof(int), cudaMemcpyHostToDevice));
-
-    float ms = time_ms([&] {
-        paged_attention_gpu(q, k, v, tables_ptr, lens_ptr, out, batch_size, max_blocks, block_size, H, D);
-    });
-
-    cudaFree(k);
-    cudaFree(v);
-    cudaFree(q);
-    cudaFree(out);
-    cudaFree(lens_ptr);
-    cudaFree(tables_ptr);
-    return ms;
+int blocks_needed(int length, int block_size) {
+    return 1 + (length - 1) / block_size;
 }
 
-// gb_per_s = bytes of k and v read / time
-void print_row(const char *kernel, int batch_size, int seq_len, int block_size, float ms) {
-    double bytes = 2.0 * batch_size * seq_len * H * D * sizeof(float);
-    double gbps = bytes / (ms * 1e6);
-    printf("%s,%d,%d,%d,%.4f,%.1f\n", kernel, batch_size, seq_len, block_size, ms, gbps);
-}
+Measurement time_paged(const Workload &workload, DeviceBatch &device, const std::vector<float> &expected, int block_size) {
+    const int blocks_per_request = blocks_needed(workload.max_length(), block_size);
+    const auto &lengths = workload.sequence_lengths;
+    std::vector<int> block_counts(lengths.size());
+    std::transform(lengths.begin(), lengths.end(), block_counts.begin(),
+                   [block_size](int length) { return blocks_needed(length, block_size); });
+    const int num_blocks = std::accumulate(block_counts.begin(), block_counts.end(), 0);
 
-int main() {
-    printf("kernel,batch_size,seq_len,block_size,ms,gb_per_s\n");
-    for (int batch_size: {8, 32}) {
-        for (int seq_len: {512, 2048}) {
-            print_row("cpu",        batch_size, seq_len, seq_len, time_cpu(batch_size, seq_len));
-            print_row("contiguous", batch_size, seq_len, seq_len, time_contiguous(batch_size, seq_len));
-            for (int block_size: {8, 16, 32, 64, 128}) {
-                print_row("paged", batch_size, seq_len, block_size, time_paged(batch_size, seq_len, block_size));
-            }
+    std::vector<int> physical_blocks(num_blocks);
+    std::iota(physical_blocks.begin(), physical_blocks.end(), 0);
+    std::mt19937 rng(0);
+    std::shuffle(physical_blocks.begin(), physical_blocks.end(), rng);
+    std::vector<int> tables(lengths.size() * blocks_per_request, -1);
+
+    const std::size_t block_elements = block_size * elements_per_token;
+    const std::size_t pool_elements = num_blocks * block_elements;
+    DeviceBuffer<float> keys(pool_elements), values(pool_elements);
+    poison_buffer(keys.data(), pool_elements);
+    poison_buffer(values.data(), pool_elements);
+
+    auto next_block = physical_blocks.begin();
+    for (std::size_t request = 0; request < lengths.size(); ++request) {
+        for (int logical_block = 0; logical_block < block_counts[request]; ++logical_block) {
+            const int physical_block = *next_block++;
+            tables[request * blocks_per_request + logical_block] = physical_block;
+
+            const int first_token = logical_block * block_size;
+            const int valid_tokens = std::min(block_size, lengths[request] - first_token);
+            const std::size_t pool_offset = physical_block * block_elements;
+            upload_cache_slice(workload.caches[request], first_token * elements_per_token,
+                               valid_tokens * elements_per_token, keys.data() + pool_offset, values.data() + pool_offset);
         }
     }
+    const DeviceBuffer<int> device_tables(tables);
+
+    const auto launch = [&] {
+        paged_attention_gpu(device.queries.data(), keys.data(), values.data(), device_tables.data(),
+                            device.lengths.data(), device.output.data(), workload.batch_size(), blocks_per_request,
+                            block_size, num_heads, head_dim);
+    };
+    return check_and_time_gpu(launch, device, expected, "paged", block_size);
+}
+
+Measurement time_cpu(const Workload &workload, std::vector<float> &expected) {
+    const auto start = std::chrono::steady_clock::now();
+    for (std::size_t request = 0; request < workload.caches.size(); ++request) {
+        const auto &cache = workload.caches[request];
+        const std::size_t offset = request * elements_per_token;
+        attention_cpu(workload.queries.data() + offset, cache.keys.data(), cache.values.data(), expected.data() + offset,
+                      workload.sequence_lengths[request], num_heads, head_dim);
+    }
+    const auto stop = std::chrono::steady_clock::now();
+    return {std::chrono::duration<float, std::milli>(stop - start).count(), 0};
+}
+
+void print_row(const char *kernel, const char *name, const Workload &workload, int block_size, Measurement measurement) {
+    // Effective bandwidth uses the logical K and V bytes for the valid tokens.
+    const double bytes = 2.0 * workload.total_tokens() * elements_per_token * sizeof(float);
+    const double gb_per_s = bytes / (measurement.milliseconds * 1e6);
+    std::printf("%s,%d,%d,%d,%.4f,%.1f,%s,%zu,%.3g\n", kernel, workload.batch_size(), workload.max_length(),
+                block_size, measurement.milliseconds, gb_per_s, name, workload.total_tokens(), measurement.max_abs_error);
+}
+
+void benchmark(const char *name, const std::vector<int> &sequence_lengths) {
+    const Workload workload = make_workload(sequence_lengths);
+    std::vector<float> expected(workload.queries.size());
+    DeviceBatch device(workload);
+
+    print_row("cpu", name, workload, workload.max_length(), time_cpu(workload, expected));
+    print_row("contiguous", name, workload, workload.max_length(), time_contiguous(workload, device, expected));
+    for (int block_size : {8, 16, 32, 64, 128}) {
+        print_row("paged", name, workload, block_size, time_paged(workload, device, expected, block_size));
+    }
+}
+
+} // namespace
+
+int main() {
+    std::puts("kernel,batch_size,seq_len,block_size,ms,gb_per_s,workload,total_tokens,max_abs_error");
+    for (int batch_size : {8, 32}) {
+        for (int seq_len : {512, 2048}) {
+            benchmark("uniform", std::vector<int>(batch_size, seq_len));
+        }
+    }
+    benchmark("mixed", {129, 257, 511});
 }
