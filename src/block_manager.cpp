@@ -22,10 +22,16 @@ int BlockManager::add_request() {
         throw std::overflow_error("Request IDs exhausted");
     }
 
-    const int req = static_cast<int>(requests.size());
-    requests.push_back({{free_blocks.back()}, 0});
+    const auto request_id = static_cast<int>(requests.size());
+    const auto block_id = free_blocks.back();
+
+    const std::vector first_block{block_id};
+    const Request request{first_block, 0};
+
+    requests.push_back(request);
     free_blocks.pop_back();
-    return req;
+
+    return request_id;
 }
 
 int BlockManager::append_token(int req) {
