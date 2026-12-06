@@ -23,7 +23,9 @@ void BlockManager::retain_block(int block_id) {
 }
 
 void BlockManager::release_block(int block_id) {
-    --block_reference_counts[static_cast<std::size_t>(block_id)];
+    int count = --block_reference_counts[static_cast<std::size_t>(block_id)];
+
+    if (count == 0) free_blocks.push_back(block_id);
 }
 
 int BlockManager::add_request() {
@@ -35,15 +37,14 @@ int BlockManager::add_request() {
     }
 
     const auto request_id = static_cast<int>(requests.size());
-    const auto block_id = free_blocks.back();
+    const auto new_block_id = free_blocks.back();
 
-    const std::vector first_block{block_id};
+    const std::vector first_block{new_block_id};
     const Request request{first_block, 0};
 
     requests.push_back(request);
     free_blocks.pop_back();
-
-    retain_block(block_id);
+    retain_block(new_block_id);
 
     return request_id;
 }
@@ -51,13 +52,15 @@ int BlockManager::add_request() {
 int BlockManager::append_token(int req) {
     Request &request = requests[active_request_index(req)];
     const int offset = request.length % block_size;
-    if (request.length > 0 && offset == 0) {
-        if (free_blocks.empty()) {
-            return -1;
-        }
 
-        request.blocks.push_back(free_blocks.back());
+    if (request.length > 0 && offset == 0) {
+        if (free_blocks.empty()) return -1;
+
+        const auto new_block_id = free_blocks.back();
+
+        request.blocks.push_back(new_block_id);
         free_blocks.pop_back();
+        retain_block(new_block_id);
     }
 
     const int slot = request.blocks.back() * block_size + offset;
@@ -67,7 +70,9 @@ int BlockManager::append_token(int req) {
 
 void BlockManager::free_request(int req) {
     Request &request = requests[active_request_index(req)];
-    free_blocks.insert(free_blocks.end(), request.blocks.rbegin(), request.blocks.rend());
+
+    for (auto i = request.blocks.rbegin(); i != request.blocks.rend(); ++i) release_block(*i);
+
     request = Request{};
 }
 
