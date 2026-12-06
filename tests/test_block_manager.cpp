@@ -75,9 +75,103 @@ static void test_freed_request_id_is_rejected() {
     std::puts("ok   freed request ID is rejected");
 }
 
+static int add_request_with_tokens(BlockManager &manager, int token_count) {
+    const int request = manager.add_request();
+    expect(request >= 0, "test request fits in the pool");
+    for (int token = 0; token < token_count; ++token) {
+        expect(manager.append_token(request) >= 0, "test token fits in the pool");
+    }
+    return request;
+}
+
+static void test_releases_join_the_back_of_the_free_queue() {
+    BlockManager manager(4, 1);
+    const int retired = add_request_with_tokens(manager, 1);
+    const int growing = add_request_with_tokens(manager, 1);
+    const int retired_block = manager.block_table(retired).front();
+    manager.free_request(retired);
+
+    expect(manager.append_token(growing) == 2, "growth takes the first block already in the free queue");
+    const int next = add_request_with_tokens(manager, 1);
+    expect(manager.block_table(next).front() == 3, "admission takes the next block already in the free queue");
+    const int replacement = add_request_with_tokens(manager, 1);
+    expect(manager.block_table(replacement).front() == retired_block, "the recently released block is reused last");
+
+    std::puts("ok   releases join the back of the free queue");
+}
+
+static void test_shared_blocks_survive_until_last_owner() {
+    constexpr int num_blocks = 2;
+    constexpr int block_size = 2;
+    BlockManager manager(num_blocks, block_size);
+    const int source = add_request_with_tokens(manager, num_blocks * block_size);
+
+    expect(manager.num_free_blocks() == 0, "the source fills the entire pool");
+    const int full_prefix = manager.add_request_with_shared_prefix(source, num_blocks);
+    const int short_prefix = manager.add_request_with_shared_prefix(full_prefix, 1);
+    expect(manager.block_table(full_prefix) == manager.block_table(source),
+           "shared admission reuses the source blocks even when the pool is full");
+
+    manager.free_request(source);
+    expect(manager.num_free_blocks() == 0, "the full-prefix request still owns both blocks");
+    manager.free_request(full_prefix);
+    expect(manager.num_free_blocks() == 1, "the short-prefix request still owns the first block");
+    manager.free_request(short_prefix);
+    expect(manager.num_free_blocks() == num_blocks, "the last owner returns the first block");
+
+    std::puts("ok   shared blocks survive until the last owner");
+}
+
+static void test_shared_request_appends_to_a_private_block() {
+    constexpr int block_size = 2;
+    BlockManager manager(3, block_size);
+    const int source = add_request_with_tokens(manager, block_size + 1);
+    const auto source_blocks = manager.block_table(source);
+
+    const int shared = manager.add_request_with_shared_prefix(source, 1);
+    expect(manager.block_table(shared) == std::vector<int>{source_blocks.front()},
+           "the shared request starts with only the requested prefix");
+    expect(manager.seq_len(shared) == block_size, "the shared request starts with one full block of tokens");
+
+    const int source_slot = manager.append_token(source);
+    const int shared_slot = manager.append_token(shared);
+    expect(source_slot >= 0 && source_slot / block_size == source_blocks.back(),
+           "the source continues in its own partial block");
+    expect(shared_slot >= 0 && shared_slot % block_size == 0, "the shared request starts at a block boundary");
+    expect(shared_slot / block_size != source_blocks.front() && shared_slot / block_size != source_blocks.back(),
+           "the shared request gets its own block for the suffix");
+
+    std::puts("ok   shared request appends to a private block");
+}
+
+static void test_invalid_shared_prefix_counts_are_rejected() {
+    constexpr int block_size = 2;
+    BlockManager manager(2, block_size);
+    const int source = add_request_with_tokens(manager, block_size + 1);
+
+    for (const int invalid_count : {-1, 0, 2}) {
+        bool rejected = false;
+        try {
+            manager.add_request_with_shared_prefix(source, invalid_count);
+        } catch (const std::invalid_argument &) {
+            rejected = true;
+        }
+        expect(rejected, "sharing requires a positive count of full blocks");
+    }
+
+    const int shared = manager.add_request_with_shared_prefix(source, 1);
+    expect(shared == source + 1, "invalid shared admission leaves the next request ID available");
+
+    std::puts("ok   invalid shared prefix counts are rejected");
+}
+
 int main() {
     test_allocation_and_growth();
     test_retry_after_pool_exhaustion();
     test_freed_request_id_is_rejected();
+    test_releases_join_the_back_of_the_free_queue();
+    test_shared_blocks_survive_until_last_owner();
+    test_shared_request_appends_to_a_private_block();
+    test_invalid_shared_prefix_counts_are_rejected();
     return EXIT_SUCCESS;
 }

@@ -3,29 +3,70 @@
 #include <limits>
 #include <stdexcept>
 
-BlockManager::BlockManager(int num_blocks, int block_size) : block_size(block_size) {
-    if (num_blocks < 0 || block_size <= 0 || num_blocks > std::numeric_limits<int>::max() / block_size) {
+BlockManager::BlockManager(int num_blocks, int tokens_per_block) : block_size(tokens_per_block) {
+    if (num_blocks < 0 || tokens_per_block <= 0 || num_blocks > std::numeric_limits<int>::max() / tokens_per_block) {
         throw std::invalid_argument("Block pool dimensions must fit in int token slots");
     }
 
-    const auto block_count = static_cast<std::size_t>(num_blocks);
+    block_pool.resize(static_cast<std::size_t>(num_blocks));
+    for (int block_id = 0; block_id < num_blocks; ++block_id) {
+        enqueue_free_block(block_id);
+    }
+}
 
-    free_blocks.reserve(block_count);
-    for (int block = num_blocks; block > 0; --block) {
-        free_blocks.push_back(block - 1);
+BlockManager::Block &BlockManager::block_metadata(int block_id) noexcept {
+    return block_pool[static_cast<std::size_t>(block_id)];
+}
+
+void BlockManager::enqueue_free_block(int block_id) noexcept {
+    Block &block = block_metadata(block_id);
+    block.previous_free = free_block_tail;
+    block.next_free = no_block;
+
+    if (free_block_tail == no_block) {
+        free_block_head = block_id;
+    } else {
+        block_metadata(free_block_tail).next_free = block_id;
+    }
+    free_block_tail = block_id;
+    ++free_block_count;
+}
+
+void BlockManager::unlink_free_block(int block_id) noexcept {
+    Block &block = block_metadata(block_id);
+    const int previous = block.previous_free;
+    const int next = block.next_free;
+
+    if (previous == no_block) {
+        free_block_head = next;
+    } else {
+        block_metadata(previous).next_free = next;
+    }
+    if (next == no_block) {
+        free_block_tail = previous;
+    } else {
+        block_metadata(next).previous_free = previous;
     }
 
-    block_reference_counts.resize(block_count, 0);
+    block.previous_free = no_block;
+    block.next_free = no_block;
+    --free_block_count;
 }
 
-void BlockManager::retain_block(int block_id) {
-    ++block_reference_counts[static_cast<std::size_t>(block_id)];
+void BlockManager::retain_block(int block_id) noexcept {
+    Block &block = block_metadata(block_id);
+    if (block.reference_count == 0) {
+        unlink_free_block(block_id);
+    }
+    ++block.reference_count;
 }
 
-void BlockManager::release_block(int block_id) {
-    int count = --block_reference_counts[static_cast<std::size_t>(block_id)];
-
-    if (count == 0) free_blocks.push_back(block_id);
+void BlockManager::release_block(int block_id) noexcept {
+    Block &block = block_metadata(block_id);
+    --block.reference_count;
+    if (block.reference_count == 0) {
+        enqueue_free_block(block_id);
+    }
 }
 
 int BlockManager::next_request_id() const {
@@ -37,18 +78,17 @@ int BlockManager::next_request_id() const {
 }
 
 int BlockManager::add_request() {
-    if (free_blocks.empty()) {
+    if (free_block_head == no_block) {
         return -1;
     }
 
     const auto request_id = next_request_id();
-    const auto new_block_id = free_blocks.back();
+    const int new_block_id = free_block_head;
 
     const std::vector first_block{new_block_id};
     const Request request{first_block, 0};
 
     requests.push_back(request);
-    free_blocks.pop_back();
     retain_block(new_block_id);
 
     return request_id;
@@ -83,12 +123,11 @@ int BlockManager::append_token(int req) {
     const int offset = request.length % block_size;
 
     if (request.length > 0 && offset == 0) {
-        if (free_blocks.empty()) return -1;
+        if (free_block_head == no_block) return -1;
 
-        const auto new_block_id = free_blocks.back();
+        const int new_block_id = free_block_head;
 
         request.blocks.push_back(new_block_id);
-        free_blocks.pop_back();
         retain_block(new_block_id);
     }
 
@@ -114,7 +153,7 @@ const std::vector<int> &BlockManager::block_table(int req) const {
 }
 
 int BlockManager::num_free_blocks() const {
-    return static_cast<int>(free_blocks.size());
+    return free_block_count;
 }
 
 std::size_t BlockManager::active_request_index(int req) const {

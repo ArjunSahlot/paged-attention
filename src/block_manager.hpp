@@ -8,7 +8,7 @@
  */
 class BlockManager {
 public:
-    BlockManager(int num_blocks, int block_size);
+    BlockManager(int num_blocks, int tokens_per_block);
 
     // Reserves the first block and returns a new request ID, or -1 if the pool is full.
     int add_request();
@@ -27,21 +27,34 @@ public:
     int num_free_blocks() const;
 
 private:
+    static constexpr int no_block = -1;
+
+    struct Block {
+        int reference_count = 0;
+        int previous_free = no_block;
+        int next_free = no_block;
+    };
+
     struct Request {
         std::vector<int> blocks; // Empty only after the request has been freed.
         int length = 0;
     };
-    std::size_t active_request_index(int req) const;
-
-    int block_size;
-    std::vector<int> free_blocks;
-    std::vector<Request> requests; // Indexed by request ID.
 
     int next_request_id() const;
+    std::size_t active_request_index(int req) const;
 
-    std::vector<int> block_reference_counts;
-    void retain_block(int block_id);
-    void release_block(int block_id);
+    Block &block_metadata(int block_id) noexcept;
+    void enqueue_free_block(int block_id) noexcept;
+    void unlink_free_block(int block_id) noexcept;
+    void retain_block(int block_id) noexcept;
+    void release_block(int block_id) noexcept;
+
+    int block_size;
+    std::vector<Block> block_pool; // Indexed by physical block ID.
+    int free_block_head = no_block;
+    int free_block_tail = no_block;
+    int free_block_count = 0;
+    std::vector<Request> requests; // Indexed by request ID.
 };
 
 
