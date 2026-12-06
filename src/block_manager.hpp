@@ -12,6 +12,7 @@ public:
 
     // Reserves the first block and returns a new request ID, or -1 if the pool is full.
     int add_request();
+    int add_request_with_shared_prefix(int source_requeust_id, int shared_block_count);
 
     // Returns the physical token slot, or -1 if the request needs a block and the pool is full.
     // Operations on unknown or freed request IDs throw std::out_of_range.
@@ -35,6 +36,8 @@ private:
     int block_size;
     std::vector<int> free_blocks;
     std::vector<Request> requests; // Indexed by request ID.
+
+    int next_request_id() const;
 
     std::vector<int> block_reference_counts;
     void retain_block(int block_id);
