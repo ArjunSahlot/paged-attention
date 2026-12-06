@@ -8,10 +8,22 @@ BlockManager::BlockManager(int num_blocks, int block_size) : block_size(block_si
         throw std::invalid_argument("Block pool dimensions must fit in int token slots");
     }
 
-    free_blocks.reserve(static_cast<std::size_t>(num_blocks));
+    const auto block_count = static_cast<std::size_t>(num_blocks);
+
+    free_blocks.reserve(block_count);
     for (int block = num_blocks; block > 0; --block) {
         free_blocks.push_back(block - 1);
     }
+
+    block_reference_counts.resize(block_count, 0);
+}
+
+void BlockManager::retain_block(int block_id) {
+    ++block_reference_counts[static_cast<std::size_t>(block_id)];
+}
+
+void BlockManager::release_block(int block_id) {
+    --block_reference_counts[static_cast<std::size_t>(block_id)];
 }
 
 int BlockManager::add_request() {
@@ -30,6 +42,8 @@ int BlockManager::add_request() {
 
     requests.push_back(request);
     free_blocks.pop_back();
+
+    retain_block(block_id);
 
     return request_id;
 }
