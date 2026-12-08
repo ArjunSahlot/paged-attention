@@ -48,6 +48,13 @@ add_executable(bench_prefix_cache bench/bench_prefix_cache.cu src/block_manager.
 target_include_directories(bench_prefix_cache PRIVATE src)
 target_link_libraries(bench_prefix_cache PRIVATE prefix_hash)
 
+option(PAGED_ATTENTION_BUILD_QWEN_REPLAY "Build the shared library for the Qwen replay benchmark" OFF)
+if(PAGED_ATTENTION_BUILD_QWEN_REPLAY)
+    add_library(qwen_replay SHARED bench/qwen/replay_bridge.cu src/attention_gpu.cu src/paged_attention.cu)
+    target_include_directories(qwen_replay PRIVATE src)
+    target_compile_features(qwen_replay PRIVATE cuda_std_17)
+endif()
+
 # Test for the paged kernels (write + attention), checked against the CPU one
 add_executable(test_paged_attention tests/test_paged_attention.cu src/paged_attention.cu src/attention_cpu.cpp src/block_manager.cpp)
 target_include_directories(test_paged_attention PRIVATE src)
