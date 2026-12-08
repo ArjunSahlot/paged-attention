@@ -1,7 +1,16 @@
 #include "block_manager.hpp"
 
+#include <algorithm>
+#include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <utility>
+
+std::size_t BlockManager::BlockHashHasher::operator()(const prefix_cache::BlockHash &hash) const noexcept {
+    std::size_t bucket_hash;
+    std::memcpy(&bucket_hash, hash.data(), sizeof(bucket_hash));
+    return bucket_hash;
+}
 
 BlockManager::BlockManager(int num_blocks, int tokens_per_block) : block_size(tokens_per_block) {
     if (num_blocks < 0 || tokens_per_block <= 0 || num_blocks > std::numeric_limits<int>::max() / tokens_per_block) {
@@ -53,6 +62,11 @@ void BlockManager::unlink_free_block(int block_id) noexcept {
     --free_block_count;
 }
 
+void BlockManager::claim_fresh_block(int block_id) noexcept {
+    evict_cached_block(block_id);
+    retain_block(block_id);
+}
+
 void BlockManager::retain_block(int block_id) noexcept {
     Block &block = block_metadata(block_id);
     if (block.reference_count == 0) {
@@ -89,33 +103,111 @@ int BlockManager::add_request() {
     const Request request{first_block, 0};
 
     requests.push_back(request);
-    retain_block(new_block_id);
+    claim_fresh_block(new_block_id);
 
     return request_id;
 }
 
-int BlockManager::add_request_with_shared_prefix(int source_requeust_id, int shared_block_count) {
-    const auto original_request = requests[active_request_index(source_requeust_id)];
-    const auto original_blocks = original_request.blocks;
+int BlockManager::add_request(const std::vector<int> &prompt_tokens) {
+    auto matched_blocks = find_cached_prefix(prompt_tokens);
+    if (matched_blocks.empty()) {
+        return add_request();
+    }
+    return add_request_with_blocks(std::move(matched_blocks));
+}
 
+std::vector<int> BlockManager::find_cached_prefix(const std::vector<int> &prompt_tokens) const {
+    if (cached_blocks.empty()) {
+        return {};
+    }
+
+    const auto tokens_per_block = static_cast<std::size_t>(block_size);
+    const auto full_blocks = std::min(prompt_tokens.size() / tokens_per_block, block_pool.size());
+    std::vector<int> matched_blocks;
+    prefix_cache::BlockHash hash{};
+    for (std::size_t block_index = 0; block_index < full_blocks; ++block_index) {
+        hash = hash_prefix_block(hash, prompt_tokens, block_index);
+        const auto hit = cached_blocks.find(hash);
+        if (hit == cached_blocks.end()) {
+            break;
+        }
+        matched_blocks.push_back(hit->second);
+    }
+    return matched_blocks;
+}
+
+int BlockManager::add_request_with_shared_prefix(int source_request_id, int shared_block_count) {
+    const auto &original_request = requests[active_request_index(source_request_id)];
     const auto original_full_blocks = original_request.length / block_size;
 
     if (shared_block_count < 1 || shared_block_count > original_full_blocks) {
         throw std::invalid_argument("Invalid requested shared block count");
     }
 
-    const std::vector subset(original_blocks.begin(), original_blocks.begin() + shared_block_count);
+    const auto first = original_request.blocks.begin();
+    return add_request_with_blocks(std::vector<int>(first, first + shared_block_count));
+}
 
+int BlockManager::add_request_with_blocks(std::vector<int> blocks) {
     const auto request_id = next_request_id();
-    const Request request{
-        subset,
-        shared_block_count * block_size
-    };
-
-    requests.push_back(request);
-    for (const auto block_id: subset) retain_block(block_id);
-
+    const int length = static_cast<int>(blocks.size()) * block_size;
+    requests.push_back({std::move(blocks), length});
+    for (int block_id : requests.back().blocks) {
+        retain_block(block_id);
+    }
     return request_id;
+}
+
+void BlockManager::cache_ready_prefix(int req, const std::vector<int> &token_ids) {
+    const auto &request = requests[active_request_index(req)];
+    if (token_ids.size() > static_cast<std::size_t>(request.length)) {
+        throw std::invalid_argument("Cannot cache tokens beyond the request length");
+    }
+
+    const auto tokens_per_block = static_cast<std::size_t>(block_size);
+    const auto full_blocks = token_ids.size() / tokens_per_block;
+    prefix_cache::BlockHash hash{};
+    for (std::size_t block_index = 0; block_index < full_blocks; ++block_index) {
+        hash = hash_prefix_block(hash, token_ids, block_index);
+        cache_block(request.blocks[block_index], hash);
+    }
+}
+
+prefix_cache::BlockHash BlockManager::hash_prefix_block(const prefix_cache::BlockHash &previous_hash,
+                                                      const std::vector<int> &token_ids,
+                                                      std::size_t block_index) const {
+    const auto tokens_per_block = static_cast<std::size_t>(block_size);
+    const auto *block_tokens = token_ids.data() + block_index * tokens_per_block;
+    return prefix_cache::hash_block(previous_hash, block_tokens, tokens_per_block);
+}
+
+void BlockManager::cache_block(int block_id, const prefix_cache::BlockHash &hash) {
+    auto &cached_hash = block_metadata(block_id).cached_hash;
+    if (cached_hash) {
+        if (*cached_hash != hash) {
+            throw std::invalid_argument("Token IDs do not match the cached prefix");
+        }
+        return;
+    }
+
+    cached_blocks.emplace(hash, block_id);
+    cached_hash = hash;
+}
+
+void BlockManager::evict_cached_block(int block_id) noexcept {
+    auto &cached_hash = block_metadata(block_id).cached_hash;
+    if (!cached_hash) {
+        return;
+    }
+
+    const auto [first, last] = cached_blocks.equal_range(*cached_hash);
+    for (auto entry = first; entry != last; ++entry) {
+        if (entry->second == block_id) {
+            cached_blocks.erase(entry);
+            break;
+        }
+    }
+    cached_hash.reset();
 }
 
 int BlockManager::append_token(int req) {
@@ -128,7 +220,7 @@ int BlockManager::append_token(int req) {
         const int new_block_id = free_block_head;
 
         request.blocks.push_back(new_block_id);
-        retain_block(new_block_id);
+        claim_fresh_block(new_block_id);
     }
 
     const int slot = request.blocks.back() * block_size + offset;

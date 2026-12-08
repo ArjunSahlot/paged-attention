@@ -197,10 +197,42 @@ bool test_block_reuse() {
     return test::expect_close("paged attention after block reuse", actual, expected);
 }
 
+bool test_attention_reuses_a_cached_prefix() {
+    constexpr int num_blocks = 2;
+    constexpr int block_size = 2;
+    constexpr int blocks_per_request = 2;
+    constexpr int num_heads = 1;
+    constexpr int head_dim = 1;
+    BlockManager manager(num_blocks, block_size);
+    PagedCache cache(num_blocks, block_size, num_heads, head_dim, block_size);
+    const TokenHistory history{{0.0f, 1.0f, 2.0f}, {1.0f, 4.0f, 9.0f}};
+
+    const std::vector<int> prefix{10, 20};
+    const int source = manager.add_request(prefix);
+    cache.write({manager.append_token(source), manager.append_token(source)},
+                {history.keys[0], history.keys[1]}, {history.values[0], history.values[1]});
+    const int cached_block = manager.block_table(source).front();
+    manager.cache_ready_prefix(source, prefix);
+    manager.free_request(source);
+
+    const int hit = manager.add_request({10, 20, 99});
+    expect(hit >= 0 && manager.seq_len(hit) == block_size, "the new request starts after the cached prefix");
+    expect(manager.block_table(hit) == std::vector<int>{cached_block}, "the new request uses the original KV block");
+    cache.write({manager.append_token(hit)}, {history.keys.back()}, {history.values.back()});
+
+    const std::vector<float> queries{1.0f};
+    const std::vector<int> sequence_lengths{manager.seq_len(hit)};
+    const auto tables = pack_block_tables(manager, {hit}, blocks_per_request);
+    const auto actual = cache.attend(queries, tables, sequence_lengths, blocks_per_request);
+    const auto expected = reference_attention(queries, {history}, sequence_lengths, num_heads, head_dim);
+    return test::expect_close("paged attention with a cached prefix", actual, expected);
+}
+
 } // namespace
 
 int main() {
     const bool interleaved_ok = test_interleaved_blocks();
     const bool reuse_ok = test_block_reuse();
-    return interleaved_ok && reuse_ok ? EXIT_SUCCESS : EXIT_FAILURE;
+    const bool prefix_ok = test_attention_reuses_a_cached_prefix();
+    return interleaved_ok && reuse_ok && prefix_ok ? EXIT_SUCCESS : EXIT_FAILURE;
 }

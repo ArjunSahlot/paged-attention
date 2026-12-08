@@ -165,6 +165,79 @@ static void test_invalid_shared_prefix_counts_are_rejected() {
     std::puts("ok   invalid shared prefix counts are rejected");
 }
 
+static void test_cached_prefix_outlives_its_source_request() {
+    BlockManager manager(4, 2);
+    const std::vector<int> prompt{10, 20, 30, 40};
+    const int source = add_request_with_tokens(manager, 4);
+    const auto cached_blocks = manager.block_table(source);
+    const int last_to_release = add_request_with_tokens(manager, 1);
+    const int last_free_block = manager.block_table(last_to_release).front();
+    manager.cache_ready_prefix(source, prompt);
+    manager.free_request(source);
+    manager.free_request(last_to_release);
+    expect(manager.num_free_blocks() == 4, "idle cached blocks count as available capacity");
+
+    const int hit = manager.add_request(prompt);
+    expect(manager.block_table(hit) == cached_blocks, "the new request reuses both cached blocks in order");
+    expect(manager.seq_len(hit) == 4, "the new request starts with four cached tokens");
+    expect(manager.num_free_blocks() == 2, "a hit removes its blocks from the free queue");
+    const int first_fresh = add_request_with_tokens(manager, 1);
+    const int second_fresh = add_request_with_tokens(manager, 1);
+    expect(manager.block_table(second_fresh).front() == last_free_block,
+           "removing cache hits from the middle preserves free queue order");
+
+    manager.free_request(hit);
+    manager.free_request(first_fresh);
+    manager.free_request(second_fresh);
+    expect(manager.num_free_blocks() == 4, "releasing requests makes every block available again");
+    std::puts("ok   cached prefix outlives its source request");
+}
+
+static void test_prefix_lookup_stops_at_the_first_unmatched_block() {
+    BlockManager manager(5, 2);
+    const int different_prefix = add_request_with_tokens(manager, 4);
+    manager.cache_ready_prefix(different_prefix, {10, 20, 30, 40});
+    const int source = add_request_with_tokens(manager, 3);
+    manager.cache_ready_prefix(source, {50, 60, 30});
+
+    const int hit = manager.add_request({50, 60, 30, 40});
+    expect(manager.seq_len(hit) == 2, "only the full block with matching prefix context is reusable");
+    expect(manager.block_table(hit) == std::vector<int>{manager.block_table(source).front()},
+           "reuse stops before the source's partial block");
+    std::puts("ok   prefix lookup stops at the first unmatched block");
+}
+
+static void test_fresh_allocation_evicts_cached_blocks() {
+    BlockManager manager(3, 1);
+    const int growth_victim = add_request_with_tokens(manager, 1);
+    const int admission_victim = add_request_with_tokens(manager, 1);
+    manager.cache_ready_prefix(growth_victim, {10});
+    manager.cache_ready_prefix(admission_victim, {20});
+    manager.free_request(growth_victim);
+    manager.free_request(admission_victim);
+
+    const int growing = add_request_with_tokens(manager, 1);
+    expect(manager.append_token(growing) == 0, "growing request reclaims the first cached block");
+    const int fresh = manager.add_request({10});
+    expect(fresh >= 0 && manager.seq_len(fresh) == 0, "lookup misses the block reclaimed by growth");
+    expect(manager.add_request({20}) == -1, "lookup misses the block reclaimed by admission");
+    std::puts("ok   fresh allocation evicts cached blocks");
+}
+
+static void test_evicting_one_copy_keeps_the_other_cached() {
+    BlockManager manager(2, 1);
+    const int first = add_request_with_tokens(manager, 1);
+    const int second = add_request_with_tokens(manager, 1);
+    manager.cache_ready_prefix(first, {10});
+    manager.cache_ready_prefix(second, {10});
+    manager.free_request(first);
+    expect(manager.add_request() >= 0, "fresh admission reclaims the first copy");
+
+    const int hit = manager.add_request({10});
+    expect(manager.block_table(hit) == manager.block_table(second), "lookup still finds the remaining copy");
+    std::puts("ok   evicting one copy keeps the other cached");
+}
+
 int main() {
     test_allocation_and_growth();
     test_retry_after_pool_exhaustion();
@@ -173,5 +246,9 @@ int main() {
     test_shared_blocks_survive_until_last_owner();
     test_shared_request_appends_to_a_private_block();
     test_invalid_shared_prefix_counts_are_rejected();
+    test_cached_prefix_outlives_its_source_request();
+    test_prefix_lookup_stops_at_the_first_unmatched_block();
+    test_fresh_allocation_evicts_cached_blocks();
+    test_evicting_one_copy_keeps_the_other_cached();
     return EXIT_SUCCESS;
 }

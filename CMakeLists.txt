@@ -25,6 +25,7 @@ target_include_directories(test_attention_cpu PRIVATE src)
 # Test for KV-cache block allocation
 add_executable(test_block_manager tests/test_block_manager.cpp src/block_manager.cpp)
 target_include_directories(test_block_manager PRIVATE src)
+target_link_libraries(test_block_manager PRIVATE prefix_hash)
 
 # Tests for contiguous GPU attention and paged KV-cache writes
 add_executable(test_attention_gpu
@@ -41,7 +42,9 @@ target_include_directories(bench_attention PRIVATE src)
 # Simulates a server with fake requests: how many fit at once with each block size, prints csv
 add_executable(bench_memory bench/bench_memory.cpp src/block_manager.cpp)
 target_include_directories(bench_memory PRIVATE src)
+target_link_libraries(bench_memory PRIVATE prefix_hash)
 
 # Test for the paged kernels (write + attention), checked against the CPU one
 add_executable(test_paged_attention tests/test_paged_attention.cu src/paged_attention.cu src/attention_cpu.cpp src/block_manager.cpp)
 target_include_directories(test_paged_attention PRIVATE src)
+target_link_libraries(test_paged_attention PRIVATE prefix_hash)
