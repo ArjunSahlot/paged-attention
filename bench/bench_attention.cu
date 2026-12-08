@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <numeric>
 #include <random>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -21,8 +22,18 @@ using test::DeviceBuffer;
 constexpr int num_heads = 32;
 constexpr int head_dim = 128;
 constexpr std::size_t elements_per_token = num_heads * head_dim;
-constexpr int repetitions = 10;
 constexpr float output_tolerance = 1e-5f;
+
+struct TimingPlan {
+    int warmup_launches;
+    int launches_per_trial;
+    int trials;
+};
+
+constexpr TimingPlan legacy_timing{0, 10, 1};
+constexpr TimingPlan report_timing{3, 10, 7};
+
+enum class PageOrder { ordered, shuffled };
 
 struct RequestCache {
     std::vector<float> keys;
@@ -89,8 +100,8 @@ struct Measurement {
 };
 
 template <typename Launch>
-Measurement check_and_time_gpu(Launch launch, DeviceBatch &device, const std::vector<float> &expected,
-                               const char *kernel, int block_size) {
+std::vector<Measurement> check_and_time_gpu(Launch launch, DeviceBatch &device, const std::vector<float> &expected,
+                                            const char *kernel, int block_size, TimingPlan timing) {
     poison_buffer(device.output.data(), expected.size());
     launch();
     test::finish_kernel(kernel);
@@ -106,23 +117,31 @@ Measurement check_and_time_gpu(Launch launch, DeviceBatch &device, const std::ve
         max_abs_error = std::max(max_abs_error, error);
     }
 
+    std::vector<Measurement> measurements;
+    measurements.reserve(timing.trials);
+    for (int warmup = 0; warmup < timing.warmup_launches; ++warmup) launch();
+
     cudaEvent_t start, stop;
     check_cuda(cudaEventCreate(&start), "create start event");
     check_cuda(cudaEventCreate(&stop), "create stop event");
-    check_cuda(cudaEventRecord(start), "record start event");
-    for (int repetition = 0; repetition < repetitions; ++repetition) launch();
-    check_cuda(cudaEventRecord(stop), "record stop event");
-    check_cuda(cudaEventSynchronize(stop), kernel);
-    check_cuda(cudaGetLastError(), kernel);
+    for (int trial = 0; trial < timing.trials; ++trial) {
+        check_cuda(cudaEventRecord(start), "record start event");
+        for (int launch_index = 0; launch_index < timing.launches_per_trial; ++launch_index) launch();
+        check_cuda(cudaEventRecord(stop), "record stop event");
+        check_cuda(cudaEventSynchronize(stop), kernel);
+        check_cuda(cudaGetLastError(), kernel);
 
-    float milliseconds;
-    check_cuda(cudaEventElapsedTime(&milliseconds, start, stop), "measure kernel time");
+        float milliseconds;
+        check_cuda(cudaEventElapsedTime(&milliseconds, start, stop), "measure kernel time");
+        measurements.push_back({milliseconds / static_cast<float>(timing.launches_per_trial), max_abs_error});
+    }
     check_cuda(cudaEventDestroy(start), "destroy start event");
     check_cuda(cudaEventDestroy(stop), "destroy stop event");
-    return {milliseconds / repetitions, max_abs_error};
+    return measurements;
 }
 
-Measurement time_contiguous(const Workload &workload, DeviceBatch &device, const std::vector<float> &expected) {
+std::vector<Measurement> time_contiguous(const Workload &workload, DeviceBatch &device,
+                                         const std::vector<float> &expected, TimingPlan timing) {
     const int max_length = workload.max_length();
     const std::size_t request_stride = max_length * elements_per_token;
     const std::size_t cache_elements = workload.caches.size() * request_stride;
@@ -140,14 +159,16 @@ Measurement time_contiguous(const Workload &workload, DeviceBatch &device, const
         attention_gpu(device.queries.data(), keys.data(), values.data(), device.lengths.data(), device.output.data(),
                       workload.batch_size(), max_length, num_heads, head_dim);
     };
-    return check_and_time_gpu(launch, device, expected, "contiguous", max_length);
+    return check_and_time_gpu(launch, device, expected, "contiguous", max_length, timing);
 }
 
 int blocks_needed(int length, int block_size) {
     return 1 + (length - 1) / block_size;
 }
 
-Measurement time_paged(const Workload &workload, DeviceBatch &device, const std::vector<float> &expected, int block_size) {
+std::vector<Measurement> time_paged(const Workload &workload, DeviceBatch &device,
+                                    const std::vector<float> &expected, int block_size, PageOrder order,
+                                    TimingPlan timing) {
     const int blocks_per_request = blocks_needed(workload.max_length(), block_size);
     const auto &lengths = workload.sequence_lengths;
     std::vector<int> block_counts(lengths.size());
@@ -157,8 +178,10 @@ Measurement time_paged(const Workload &workload, DeviceBatch &device, const std:
 
     std::vector<int> physical_blocks(num_blocks);
     std::iota(physical_blocks.begin(), physical_blocks.end(), 0);
-    std::mt19937 rng(0);
-    std::shuffle(physical_blocks.begin(), physical_blocks.end(), rng);
+    if (order == PageOrder::shuffled) {
+        std::mt19937 rng(0);
+        std::shuffle(physical_blocks.begin(), physical_blocks.end(), rng);
+    }
     std::vector<int> tables(lengths.size() * blocks_per_request, -1);
 
     const std::size_t block_elements = block_size * elements_per_token;
@@ -187,7 +210,8 @@ Measurement time_paged(const Workload &workload, DeviceBatch &device, const std:
                             device.lengths.data(), device.output.data(), workload.batch_size(), blocks_per_request,
                             block_size, num_heads, head_dim);
     };
-    return check_and_time_gpu(launch, device, expected, "paged", block_size);
+    const char *layout = order == PageOrder::ordered ? "paged (ordered)" : "paged";
+    return check_and_time_gpu(launch, device, expected, layout, block_size, timing);
 }
 
 Measurement time_cpu(const Workload &workload, std::vector<float> &expected) {
@@ -210,26 +234,56 @@ void print_row(const char *kernel, const char *name, const Workload &workload, i
                 block_size, measurement.milliseconds, gb_per_s, name, workload.total_tokens(), measurement.max_abs_error);
 }
 
-void benchmark(const char *name, const std::vector<int> &sequence_lengths) {
+void print_report_trials(const char *name, const Workload &workload, int page_size, const char *layout,
+                         const std::vector<Measurement> &measurements) {
+    for (std::size_t trial = 0; trial < measurements.size(); ++trial) {
+        const auto &measurement = measurements[trial];
+        std::printf("%s,%d,%d,%zu,%d,%s,%zu,%.8f,%.3g\n", name, workload.batch_size(), workload.max_length(),
+                    workload.total_tokens(), page_size, layout, trial + 1, measurement.milliseconds,
+                    measurement.max_abs_error);
+    }
+}
+
+void benchmark(const char *name, const std::vector<int> &sequence_lengths, bool report) {
     const Workload workload = make_workload(sequence_lengths);
     std::vector<float> expected(workload.queries.size());
     DeviceBatch device(workload);
+    const auto cpu = time_cpu(workload, expected);
 
-    print_row("cpu", name, workload, workload.max_length(), time_cpu(workload, expected));
-    print_row("contiguous", name, workload, workload.max_length(), time_contiguous(workload, device, expected));
+    if (report) {
+        print_report_trials(name, workload, 0, "contiguous", time_contiguous(workload, device, expected, report_timing));
+        for (int page_size : {8, 16, 32, 64}) {
+            print_report_trials(name, workload, page_size, "ordered",
+                                time_paged(workload, device, expected, page_size, PageOrder::ordered, report_timing));
+            print_report_trials(name, workload, page_size, "shuffled",
+                                time_paged(workload, device, expected, page_size, PageOrder::shuffled, report_timing));
+        }
+        return;
+    }
+
+    print_row("cpu", name, workload, workload.max_length(), cpu);
+    print_row("contiguous", name, workload, workload.max_length(),
+              time_contiguous(workload, device, expected, legacy_timing).front());
     for (int block_size : {8, 16, 32, 64, 128}) {
-        print_row("paged", name, workload, block_size, time_paged(workload, device, expected, block_size));
+        print_row("paged", name, workload, block_size,
+                  time_paged(workload, device, expected, block_size, PageOrder::shuffled, legacy_timing).front());
     }
 }
 
 } // namespace
 
-int main() {
-    std::puts("kernel,batch_size,seq_len,block_size,ms,gb_per_s,workload,total_tokens,max_abs_error");
+int main(int argc, char *argv[]) {
+    const bool report = argc == 2 && std::string_view(argv[1]) == "--report";
+    if (argc != 1 && !report) {
+        std::fprintf(stderr, "Usage: %s [--report]\n", argv[0]);
+        return EXIT_FAILURE;
+    }
+    std::puts(report ? "case,batch_size,max_context,total_tokens,page_size,layout,trial,ms,max_abs_error"
+                     : "kernel,batch_size,seq_len,block_size,ms,gb_per_s,workload,total_tokens,max_abs_error");
     for (int batch_size : {8, 32}) {
         for (int seq_len : {512, 2048}) {
-            benchmark("uniform", std::vector<int>(batch_size, seq_len));
+            benchmark("uniform", std::vector<int>(batch_size, seq_len), report);
         }
     }
-    benchmark("mixed", {129, 257, 511});
+    benchmark("mixed", {129, 257, 511}, report);
 }
