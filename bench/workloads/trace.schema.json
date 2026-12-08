@@ -1,0 +1,61 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://paged-attention.local/schemas/trace.schema.json",
+  "title": "Serving trace v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "workload", "source", "policy", "status", "frames"],
+  "properties": {
+    "version": { "const": 1 },
+    "workload": { "$ref": "https://paged-attention.local/schemas/workload.schema.json" },
+    "source": { "enum": ["measured", "simulated"] },
+    "policy": { "enum": ["paged", "reserve-max"] },
+    "status": { "enum": ["completed", "capacity-exhausted"] },
+    "detail": { "type": "string" },
+    "model": { "type": "string", "minLength": 1 },
+    "frames": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "$ref": "#/definitions/frame" }
+    }
+  },
+  "definitions": {
+    "milliseconds": { "type": ["number", "null"], "minimum": 0 },
+    "frame": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tick", "elapsedMs", "batch", "requests"],
+      "properties": {
+        "tick": { "type": "integer", "minimum": 0 },
+        "elapsedMs": { "$ref": "#/definitions/milliseconds" },
+        "batch": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "requests": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/request" }
+        }
+      }
+    },
+    "request": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "state", "cachedTokens", "generatedTokens", "text", "blocks", "firstTokenMs"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "state": { "enum": ["queued", "running", "finished"] },
+        "cachedTokens": { "type": "integer", "minimum": 0 },
+        "generatedTokens": { "type": "integer", "minimum": 0 },
+        "text": { "type": "string" },
+        "blocks": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "type": "integer", "minimum": 0 }
+        },
+        "firstTokenMs": { "$ref": "#/definitions/milliseconds" }
+      }
+    }
+  }
+}

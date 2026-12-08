@@ -1,0 +1,38 @@
+{
+  "version": 1,
+  "id": "staggered-prompts",
+  "title": "Staggered prompts and page reuse",
+  "pageSize": 16,
+  "pageCount": 10,
+  "reserveTokens": 80,
+  "requests": [
+    {
+      "id": "river",
+      "prompt": "A city can learn a lot from its river. In the spring, high water reaches the old stone steps and covers the footpath near the bridge. By late summer, the water recedes until the rocks are visible again. The park ranger keeps a handwritten record of the water level each morning.",
+      "promptTokens": 59,
+      "arrivalTick": 0,
+      "maxNewTokens": 20
+    },
+    {
+      "id": "student",
+      "prompt": "The best thing about studying computer science is",
+      "promptTokens": 8,
+      "arrivalTick": 0,
+      "maxNewTokens": 16
+    },
+    {
+      "id": "garden",
+      "prompt": "In the community garden, the old greenhouse stays warm after sunset. The volunteers discovered that",
+      "promptTokens": 17,
+      "arrivalTick": 3,
+      "maxNewTokens": 12
+    },
+    {
+      "id": "baker",
+      "prompt": "Every morning the café fills with the smell of fresh bread. Today, as the baker opens the door,",
+      "promptTokens": 21,
+      "arrivalTick": 17,
+      "maxNewTokens": 17
+    }
+  ]
+}
