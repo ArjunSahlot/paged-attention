@@ -9,6 +9,8 @@ bun install --frozen-lockfile
 bun run dev
 ```
 
+Use `bun run dev:host` when accessing the dev server through a forwarded port or from another device.
+
 Run `bun run check` for Svelte and TypeScript checks. `bun run build` writes a static site to `dist/`, and `bun run preview` serves that build locally. Playback and file import run in the browser.
 
 The viewer validates workload and trace files against the shared [schemas](../bench/workloads/) before rendering. Select a request to highlight its pages or select a page to see its owner and occupancy at the current tick. Each comparison pane uses the page size recorded in its own trace.
