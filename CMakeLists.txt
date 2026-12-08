@@ -44,6 +44,10 @@ add_executable(bench_memory bench/bench_memory.cpp src/block_manager.cpp)
 target_include_directories(bench_memory PRIVATE src)
 target_link_libraries(bench_memory PRIVATE prefix_hash)
 
+add_executable(bench_prefix_cache bench/bench_prefix_cache.cu src/block_manager.cpp src/paged_attention.cu)
+target_include_directories(bench_prefix_cache PRIVATE src)
+target_link_libraries(bench_prefix_cache PRIVATE prefix_hash)
+
 # Test for the paged kernels (write + attention), checked against the CPU one
 add_executable(test_paged_attention tests/test_paged_attention.cu src/paged_attention.cu src/attention_cpu.cpp src/block_manager.cpp)
 target_include_directories(test_paged_attention PRIVATE src)
