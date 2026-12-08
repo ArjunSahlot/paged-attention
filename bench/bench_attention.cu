@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <initializer_list>
 #include <iostream>
 #include <limits>
 #include <numeric>
@@ -37,6 +38,7 @@ struct TimingPlan {
 
 constexpr TimingPlan legacy_timing{0, 10, 1};
 constexpr TimingPlan report_timing{3, 10, 7};
+constexpr TimingPlan comparison_timing{3, 10, 25};
 
 enum class PageOrder { ordered, shuffled };
 
@@ -353,6 +355,33 @@ void benchmark(const char *name, const std::vector<int> &sequence_lengths, bool 
     }
 }
 
+void benchmark_comparison_workload(int batch_size, int context_length, std::initializer_list<int> ordered_sizes,
+                                    std::initializer_list<int> shuffled_sizes) {
+    const Workload workload = make_workload(std::vector<int>(batch_size, context_length));
+    std::vector<float> expected(workload.queries.size());
+    DeviceBatch device(workload);
+    time_cpu(workload, expected);
+
+    print_report_trials("uniform", workload, 0, "contiguous",
+                        time_contiguous(workload, device, expected, comparison_timing));
+    for (int page_size : ordered_sizes) {
+        print_report_trials("uniform", workload, page_size, "ordered",
+                            time_paged(workload, device, expected, page_size, PageOrder::ordered, comparison_timing));
+    }
+    for (int page_size : shuffled_sizes) {
+        print_report_trials("uniform", workload, page_size, "shuffled",
+                            time_paged(workload, device, expected, page_size, PageOrder::shuffled, comparison_timing));
+    }
+}
+
+void benchmark_comparison() {
+    std::puts(report_header);
+    benchmark_comparison_workload(32, 2048, {8, 16, 32, 64}, {1, 8, 16, 32, 64, 128});
+    for (int context_length : {128, 256, 512, 1024, 2048, 4096, 8192}) {
+        benchmark_comparison_workload(16, context_length, {}, {16});
+    }
+}
+
 } // namespace
 
 int main(int argc, char *argv[]) {
@@ -365,9 +394,13 @@ int main(int argc, char *argv[]) {
         }
         return EXIT_SUCCESS;
     }
+    if (argc == 2 && std::string_view(argv[1]) == "--comparison") {
+        benchmark_comparison();
+        return EXIT_SUCCESS;
+    }
     const bool report = argc == 2 && std::string_view(argv[1]) == "--report";
     if (argc != 1 && !report) {
-        std::fprintf(stderr, "Usage: %s [--report | --trace-layout]\n", argv[0]);
+        std::fprintf(stderr, "Usage: %s [--report | --trace-layout | --comparison]\n", argv[0]);
         return EXIT_FAILURE;
     }
     std::puts(report ? report_header
