@@ -4,8 +4,13 @@
 #include <cstddef>
 #include <cstdio>
 #include <deque>
+#include <iostream>
+#include <limits>
+#include <numeric>
 #include <random>
 #include <stdexcept>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -16,6 +21,7 @@ constexpr int total_cache_slots = 64 * max_sequence_length;
 struct Request {
     int prompt_length;
     int output_length;
+    std::size_t arrival_tick = 0;
 };
 
 struct Stats {
@@ -48,28 +54,40 @@ int pool_block_count(int total_slots, int block_size) {
 
 class ServingSimulation {
 public:
-    ServingSimulation(const std::vector<Request> &requests, int total_slots, int block_size)
+    ServingSimulation(const std::vector<Request> &requests, int total_slots, int block_size, int trace_page_size = 0)
         : requests_(requests), generated_tokens_(requests.size(), 0), block_size_(block_size),
-          block_count_(pool_block_count(total_slots, block_size)), cache_(block_count_, block_size) {
-        for (std::size_t index = 0; index < requests_.size(); ++index) {
-            const auto &request = requests_[index];
-            if (request.prompt_length <= 0 || request.prompt_length >= max_sequence_length ||
-                request.output_length <= 0 || request.output_length > max_sequence_length - request.prompt_length ||
-                blocks_needed(request.prompt_length + request.output_length) > block_count_) {
+          block_count_(pool_block_count(total_slots, block_size)), trace_page_size_(trace_page_size),
+          cache_(block_count_, block_size), arrivals_(requests.size()) {
+        for (const auto &request : requests_) {
+            const auto required_tokens = static_cast<long long>(request.prompt_length) + request.output_length -
+                                         (trace_page_size_ > 0 ? 1 : 0);
+            if (request.prompt_length <= 0 || request.output_length <= 0 ||
+                (trace_page_size_ == 0 && required_tokens > max_sequence_length) ||
+                required_tokens > static_cast<long long>(block_count_) * block_size_) {
                 throw std::invalid_argument("each request must fit in an empty cache and generate at least one token");
             }
-            waiting_.push_back(index);
         }
+        std::iota(arrivals_.begin(), arrivals_.end(), std::size_t{0});
+        std::stable_sort(arrivals_.begin(), arrivals_.end(), [&](std::size_t left, std::size_t right) {
+            return requests_[left].arrival_tick < requests_[right].arrival_tick;
+        });
     }
 
-    Stats run() {
+    Stats run(std::ostream *trace = nullptr) {
         Stats stats;
         double total_running = 0;
         double total_waste = 0;
+        std::vector<std::size_t> batch;
+        std::size_t tick = 0;
 
-        while (!waiting_.empty() || !running_.empty()) {
+        while (next_arrival_ < arrivals_.size() || !waiting_.empty() || !running_.empty()) {
+            if (waiting_.empty() && running_.empty()) {
+                tick = std::max(tick, requests_[arrivals_[next_arrival_]].arrival_tick);
+            }
+            enqueue_arrivals(tick);
             admit_waiting_requests();
-            stats.preemptions += decode_one_token_per_request();
+            batch.clear();
+            stats.preemptions += decode_one_token_per_request(trace == nullptr ? nullptr : &batch);
             if (running_.empty()) {
                 throw std::logic_error("a decode step made no progress");
             }
@@ -79,6 +97,10 @@ public:
             total_waste += unused_reserved_fraction();
             ++stats.steps;
             retire_completed_requests();
+            if (trace != nullptr) {
+                write_frame(*trace, tick, batch);
+            }
+            ++tick;
         }
 
         if (stats.steps > 0) {
@@ -92,16 +114,27 @@ private:
     struct RunningRequest {
         std::size_t workload_index;
         int cache_id;
+        bool has_prefill_output;
     };
 
     int blocks_needed(int tokens) const {
         return 1 + (tokens - 1) / block_size_;
     }
 
+    void enqueue_arrivals(std::size_t tick) {
+        while (next_arrival_ < arrivals_.size() && requests_[arrivals_[next_arrival_]].arrival_tick <= tick) {
+            waiting_.push_back(arrivals_[next_arrival_]);
+            ++next_arrival_;
+        }
+    }
+
     void admit_waiting_requests() {
         while (!waiting_.empty()) {
             const std::size_t index = waiting_.front();
-            const int tokens_to_cache = requests_[index].prompt_length + generated_tokens_[index];
+            const int previous_outputs = generated_tokens_[index];
+            // The trace models the last sampled token entering KV on the next decode step.
+            const int cached_outputs = trace_page_size_ > 0 ? std::max(0, previous_outputs - 1) : previous_outputs;
+            const int tokens_to_cache = requests_[index].prompt_length + cached_outputs;
             if (blocks_needed(tokens_to_cache) > cache_.num_free_blocks()) {
                 return;
             }
@@ -115,16 +148,20 @@ private:
                     throw std::logic_error("the admitted request could not restore its cached tokens");
                 }
             }
-            running_.push_back({index, cache_id});
+            running_.push_back({index, cache_id, trace_page_size_ > 0 && previous_outputs == 0});
             waiting_.pop_front();
         }
     }
 
-    std::size_t decode_one_token_per_request() {
+    std::size_t decode_one_token_per_request(std::vector<std::size_t> *batch) {
         std::size_t preemptions = 0;
         for (std::size_t index = 0; index < running_.size();) {
-            const auto &request = running_[index];
-            if (cache_.append_token(request.cache_id) >= 0) {
+            auto &request = running_[index];
+            const bool from_prefill = std::exchange(request.has_prefill_output, false);
+            if (from_prefill || cache_.append_token(request.cache_id) >= 0) {
+                if (!from_prefill && batch != nullptr) {
+                    batch->push_back(request.workload_index);
+                }
                 ++generated_tokens_[request.workload_index];
                 ++index;
                 continue;
@@ -138,6 +175,53 @@ private:
             ++preemptions;
         }
         return preemptions;
+    }
+
+    void write_frame(std::ostream &out, std::size_t tick, const std::vector<std::size_t> &batch) const {
+        out << "{\"tick\":" << tick << ",\"batch\":[";
+        for (std::size_t index = 0; index < batch.size(); ++index) {
+            out << (index == 0 ? "" : ",") << batch[index];
+        }
+        out << "],\"requests\":[";
+
+        std::vector<int> cache_ids(requests_.size(), -1);
+        for (const auto &request : running_) {
+            cache_ids[request.workload_index] = request.cache_id;
+        }
+        bool first_request = true;
+        for (std::size_t index = 0; index < requests_.size(); ++index) {
+            if (requests_[index].arrival_tick > tick) {
+                continue;
+            }
+            const int cache_id = cache_ids[index];
+            const int generated = generated_tokens_[index];
+            const char *state = "queued";
+            if (cache_id >= 0) {
+                state = "running";
+            } else if (generated == requests_[index].output_length) {
+                state = "finished";
+            }
+            out << (first_request ? "" : ",") << "{\"id\":" << index << ",\"state\":\"" << state
+                << "\",\"cachedTokens\":" << (cache_id < 0 ? 0 : cache_.seq_len(cache_id))
+                << ",\"generatedTokens\":" << generated << ",\"blocks\":[";
+            if (cache_id >= 0) {
+                write_pages(out, cache_.block_table(cache_id));
+            }
+            out << "]}";
+            first_request = false;
+        }
+        out << "]}\n";
+    }
+
+    void write_pages(std::ostream &out, const std::vector<int> &blocks) const {
+        const int pages_per_block = block_size_ / trace_page_size_;
+        bool first_page = true;
+        for (const int block : blocks) {
+            for (int offset = 0; offset < pages_per_block; ++offset) {
+                out << (first_page ? "" : ",") << block * pages_per_block + offset;
+                first_page = false;
+            }
+        }
     }
 
     double unused_reserved_fraction() const {
@@ -165,14 +249,54 @@ private:
     std::vector<int> generated_tokens_;
     int block_size_;
     int block_count_;
+    int trace_page_size_;
     BlockManager cache_;
+    std::vector<std::size_t> arrivals_;
+    std::size_t next_arrival_ = 0;
     std::deque<std::size_t> waiting_;
     std::vector<RunningRequest> running_;
 };
 
+int run_trace() {
+    int page_size = 0;
+    int page_count = 0;
+    int allocation_block_size = 0;
+    int request_count = 0;
+    if (!(std::cin >> page_size >> page_count >> allocation_block_size >> request_count) ||
+        page_size <= 0 || page_count <= 0 || allocation_block_size <= 0 || request_count <= 0 ||
+        allocation_block_size % page_size != 0 || page_count > std::numeric_limits<int>::max() / page_size) {
+        throw std::invalid_argument("expected a valid page budget, allocation block size and request count");
+    }
+    std::vector<Request> requests;
+    requests.reserve(static_cast<std::size_t>(request_count));
+    for (int index = 0; index < request_count; ++index) {
+        Request request{};
+        int arrival_tick = 0;
+        if (!(std::cin >> request.prompt_length >> request.output_length >> arrival_tick) || arrival_tick < 0) {
+            throw std::invalid_argument("expected prompt tokens, output tokens and arrival tick for each request");
+        }
+        request.arrival_tick = static_cast<std::size_t>(arrival_tick);
+        requests.push_back(request);
+    }
+    ServingSimulation(requests, page_size * page_count, allocation_block_size, page_size).run(&std::cout);
+    return 0;
+}
+
 } // namespace
 
-int main() {
+int main(int argc, char **argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--trace") {
+        try {
+            return run_trace();
+        } catch (const std::exception &error) {
+            std::fprintf(stderr, "bench_memory: %s\n", error.what());
+            return 1;
+        }
+    }
+    if (argc != 1) {
+        std::fprintf(stderr, "usage: bench_memory [--trace]\n");
+        return 1;
+    }
     std::mt19937 rng(0);
     const auto requests = make_requests(1000, rng);
 
