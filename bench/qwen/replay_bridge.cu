@@ -96,7 +96,7 @@ extern "C" int qwen_replay_attention(const QwenReplayAttention *input, int launc
 }
 
 extern "C" int qwen_decode_attention(const QwenReplayAttention *input) noexcept {
-    if (input == nullptr || input->block_tables == nullptr || !valid_attention(*input)) {
+    if (input == nullptr || !valid_attention(*input)) {
         return cudaErrorInvalidValue;
     }
     return enqueue_attention(*input, 1);

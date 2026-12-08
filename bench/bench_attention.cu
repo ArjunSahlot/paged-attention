@@ -9,8 +9,12 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <iostream>
+#include <limits>
 #include <numeric>
 #include <random>
+#include <stdexcept>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -23,6 +27,7 @@ constexpr int num_heads = 32;
 constexpr int head_dim = 128;
 constexpr std::size_t elements_per_token = num_heads * head_dim;
 constexpr float output_tolerance = 1e-5f;
+constexpr const char *report_header = "case,batch_size,max_context,total_tokens,page_size,layout,trial,ms,max_abs_error";
 
 struct TimingPlan {
     int warmup_launches;
@@ -166,33 +171,31 @@ int blocks_needed(int length, int block_size) {
     return 1 + (length - 1) / block_size;
 }
 
-std::vector<Measurement> time_paged(const Workload &workload, DeviceBatch &device,
-                                    const std::vector<float> &expected, int block_size, PageOrder order,
-                                    TimingPlan timing) {
+struct PagedLayout {
+    int block_size;
+    int pool_blocks;
+    // Physical IDs in request order, with each request's pages in logical order.
+    std::vector<int> physical_blocks;
+};
+
+std::vector<Measurement> time_paged_layout(const Workload &workload, DeviceBatch &device,
+                                           const std::vector<float> &expected, const PagedLayout &layout,
+                                           const char *label, TimingPlan timing) {
+    const int block_size = layout.block_size;
     const int blocks_per_request = blocks_needed(workload.max_length(), block_size);
     const auto &lengths = workload.sequence_lengths;
-    std::vector<int> block_counts(lengths.size());
-    std::transform(lengths.begin(), lengths.end(), block_counts.begin(),
-                   [block_size](int length) { return blocks_needed(length, block_size); });
-    const int num_blocks = std::accumulate(block_counts.begin(), block_counts.end(), 0);
-
-    std::vector<int> physical_blocks(num_blocks);
-    std::iota(physical_blocks.begin(), physical_blocks.end(), 0);
-    if (order == PageOrder::shuffled) {
-        std::mt19937 rng(0);
-        std::shuffle(physical_blocks.begin(), physical_blocks.end(), rng);
-    }
     std::vector<int> tables(lengths.size() * blocks_per_request, -1);
 
     const std::size_t block_elements = block_size * elements_per_token;
-    const std::size_t pool_elements = num_blocks * block_elements;
+    const std::size_t pool_elements = layout.pool_blocks * block_elements;
     DeviceBuffer<float> keys(pool_elements), values(pool_elements);
     poison_buffer(keys.data(), pool_elements);
     poison_buffer(values.data(), pool_elements);
 
-    auto next_block = physical_blocks.begin();
+    auto next_block = layout.physical_blocks.begin();
     for (std::size_t request = 0; request < lengths.size(); ++request) {
-        for (int logical_block = 0; logical_block < block_counts[request]; ++logical_block) {
+        const int block_count = blocks_needed(lengths[request], block_size);
+        for (int logical_block = 0; logical_block < block_count; ++logical_block) {
             const int physical_block = *next_block++;
             tables[request * blocks_per_request + logical_block] = physical_block;
 
@@ -210,8 +213,25 @@ std::vector<Measurement> time_paged(const Workload &workload, DeviceBatch &devic
                             device.lengths.data(), device.output.data(), workload.batch_size(), blocks_per_request,
                             block_size, num_heads, head_dim);
     };
-    const char *layout = order == PageOrder::ordered ? "paged (ordered)" : "paged";
-    return check_and_time_gpu(launch, device, expected, layout, block_size, timing);
+    return check_and_time_gpu(launch, device, expected, label, block_size, timing);
+}
+
+std::vector<Measurement> time_paged(const Workload &workload, DeviceBatch &device,
+                                    const std::vector<float> &expected, int block_size, PageOrder order,
+                                    TimingPlan timing) {
+    int num_blocks = 0;
+    for (const int length : workload.sequence_lengths) {
+        num_blocks += blocks_needed(length, block_size);
+    }
+    PagedLayout layout{block_size, num_blocks, std::vector<int>(num_blocks)};
+    auto &pages = layout.physical_blocks;
+    std::iota(pages.begin(), pages.end(), 0);
+    if (order == PageOrder::shuffled) {
+        std::mt19937 rng(0);
+        std::shuffle(pages.begin(), pages.end(), rng);
+    }
+    const char *label = order == PageOrder::ordered ? "paged (ordered)" : "paged";
+    return time_paged_layout(workload, device, expected, layout, label, timing);
 }
 
 Measurement time_cpu(const Workload &workload, std::vector<float> &expected) {
@@ -244,6 +264,69 @@ void print_report_trials(const char *name, const Workload &workload, int page_si
     }
 }
 
+PagedLayout read_layout(std::istream &input, int block_size, int pool_blocks, std::size_t occupied_blocks) {
+    PagedLayout layout{block_size, pool_blocks, std::vector<int>(occupied_blocks)};
+    for (int &block : layout.physical_blocks) {
+        if (!(input >> block) || block < 0 || block >= pool_blocks) {
+            throw std::invalid_argument("expected a physical page ID within the pool");
+        }
+    }
+    return layout;
+}
+
+void benchmark_trace_layouts(std::istream &input) {
+    int block_size = 0;
+    int pool_blocks = 0;
+    int case_count = 0;
+    if (!(input >> block_size >> pool_blocks >> case_count) || block_size <= 0 || pool_blocks <= 0 ||
+        case_count <= 0 || pool_blocks > std::numeric_limits<int>::max() / block_size) {
+        throw std::invalid_argument("expected page size, pool page count, and case count");
+    }
+
+    std::puts(report_header);
+    for (int experiment = 0; experiment < case_count; ++experiment) {
+        std::string name;
+        int batch_size = 0;
+        if (!(input >> name >> batch_size) || name.find(',') != std::string::npos || batch_size <= 0 ||
+            batch_size > pool_blocks) {
+            throw std::invalid_argument("expected a CSV-safe case name and a valid batch size");
+        }
+
+        std::vector<int> lengths(batch_size);
+        int occupied_blocks = 0;
+        for (int &length : lengths) {
+            if (!(input >> length) || length <= 0 || blocks_needed(length, block_size) > pool_blocks - occupied_blocks) {
+                throw std::invalid_argument("expected positive sequence lengths fitting the pool");
+            }
+            occupied_blocks += blocks_needed(length, block_size);
+        }
+
+        const auto trace = read_layout(input, block_size, pool_blocks, occupied_blocks);
+        const auto ordered = read_layout(input, block_size, pool_blocks, occupied_blocks);
+        const auto shuffled = read_layout(input, block_size, pool_blocks, occupied_blocks);
+        const auto &ordered_blocks = ordered.physical_blocks;
+        if (!std::is_sorted(ordered_blocks.begin(), ordered_blocks.end()) ||
+            std::adjacent_find(ordered_blocks.begin(), ordered_blocks.end()) != ordered_blocks.end() ||
+            !std::is_permutation(trace.physical_blocks.begin(), trace.physical_blocks.end(), ordered_blocks.begin()) ||
+            !std::is_permutation(shuffled.physical_blocks.begin(), shuffled.physical_blocks.end(), ordered_blocks.begin())) {
+            throw std::invalid_argument("layouts must use the same unique physical pages, sorted in the ordered case");
+        }
+
+        const Workload workload = make_workload(lengths);
+        std::vector<float> expected(workload.queries.size());
+        DeviceBatch device(workload);
+        time_cpu(workload, expected);
+        print_report_trials(name.c_str(), workload, 0, "contiguous",
+                            time_contiguous(workload, device, expected, report_timing));
+        print_report_trials(name.c_str(), workload, block_size, "ordered",
+                            time_paged_layout(workload, device, expected, ordered, "ordered", report_timing));
+        print_report_trials(name.c_str(), workload, block_size, "trace",
+                            time_paged_layout(workload, device, expected, trace, "trace", report_timing));
+        print_report_trials(name.c_str(), workload, block_size, "shuffled",
+                            time_paged_layout(workload, device, expected, shuffled, "shuffled", report_timing));
+    }
+}
+
 void benchmark(const char *name, const std::vector<int> &sequence_lengths, bool report) {
     const Workload workload = make_workload(sequence_lengths);
     std::vector<float> expected(workload.queries.size());
@@ -273,12 +356,21 @@ void benchmark(const char *name, const std::vector<int> &sequence_lengths, bool 
 } // namespace
 
 int main(int argc, char *argv[]) {
+    if (argc == 2 && std::string_view(argv[1]) == "--trace-layout") {
+        try {
+            benchmark_trace_layouts(std::cin);
+        } catch (const std::exception &error) {
+            std::fprintf(stderr, "bench_attention: %s\n", error.what());
+            return EXIT_FAILURE;
+        }
+        return EXIT_SUCCESS;
+    }
     const bool report = argc == 2 && std::string_view(argv[1]) == "--report";
     if (argc != 1 && !report) {
-        std::fprintf(stderr, "Usage: %s [--report]\n", argv[0]);
+        std::fprintf(stderr, "Usage: %s [--report | --trace-layout]\n", argv[0]);
         return EXIT_FAILURE;
     }
-    std::puts(report ? "case,batch_size,max_context,total_tokens,page_size,layout,trial,ms,max_abs_error"
+    std::puts(report ? report_header
                      : "kernel,batch_size,seq_len,block_size,ms,gb_per_s,workload,total_tokens,max_abs_error");
     for (int batch_size : {8, 32}) {
         for (int seq_len : {512, 2048}) {
