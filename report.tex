@@ -1,0 +1,267 @@
+\documentclass[conference]{IEEEtran}
+\usepackage{amsmath}
+\usepackage{url}
+\usepackage{tikz}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+
+\renewcommand{\ttdefault}{lmtt}
+\DeclareRobustCommand{\code}[1]{\texttt{\detokenize{#1}}}
+
+\begin{document}
+
+    \title{PagedAttention for LLM Inference}
+
+    \author{\IEEEauthorblockN{Arjun Sahlot, James Ding, Geet Gambhir}
+    \IEEEauthorblockA{University of Wisconsin--Madison\\CS 759 Final Project, Fall 2026}}
+
+    \maketitle
+
+    \begin{abstract}
+        We built a C++ and CUDA implementation of PagedAttention that assigns 16-token KV cache blocks as requests grow. In a serving simulation, paging ran about three times as many requests at once (166.1 vs.\ 55.5 on average) and reduced unused reserved KV slots from 76.2\% to 1.5\%. On an RTX PRO 6000 Blackwell, ordered and shuffled 16-token blocks added 2.5\% and 13.9\% to kernel time at batch 32 and context length 2,048. On the same GPU, paging reached $1.48\times$ the contiguous output throughput in a Qwen1.5-0.5B generation benchmark at the same KV budget.
+    \end{abstract}
+
+    \section{Problem Formulation}
+
+    LLMs generate one token at a time. For one head with head size $d$, a decode step computes
+    \begin{equation}
+        \mathrm{out} = \mathrm{softmax}\left(\frac{q K^T}{\sqrt{d}}\right)V.
+    \end{equation}
+    The KV cache saves the keys $K$ and values $V$ so we can reuse them on each step. The cache grows by one row per token, and we do not know the final length up front. A naive approach reserves one contiguous chunk sized for the maximum length, for example 2,048 tokens. When requests stop early, much of that reservation sits empty. PagedAttention~\cite{vllm} assigns fixed-size blocks as requests grow (Fig.~\ref{fig:reservation}).
+
+    \begin{figure}[!b]
+        \centering
+        \begin{tikzpicture}[x=0.038cm,y=0.37cm,font=\footnotesize]
+            \node[anchor=west,inner sep=0pt] at (0,5.95) {Reserve 128 slots per request};
+            \node[anchor=west,inner sep=0pt] at (0,3.15) {Allocate 16-token blocks};
+            \node[anchor=west,inner sep=0pt] at (132,5.95) {Used / assigned};
+            \foreach \row/\used/\assigned in {5/59/128,4/109/128,2.2/59/64,1.2/109/112} {
+                \fill[black!16] (0,\row) rectangle (\assigned,\row+0.58);
+                \fill[black!70] (0,\row) rectangle (\used,\row+0.58);
+                \draw[black!40,line width=0.25pt] (0,\row) rectangle (\assigned,\row+0.58);
+                \node[anchor=west,inner sep=0pt] at (132,\row+0.29) {\used{} / \assigned{}};
+            }
+            \foreach \x in {16,32,48}
+            \draw[white,line width=0.4pt] (\x,2.2) -- (\x,2.78);
+            \foreach \x in {16,32,48,64,80,96}
+            \draw[white,line width=0.4pt] (\x,1.2) -- (\x,1.78);
+            \fill[black!70] (0,0.02) rectangle (6,0.48);
+            \node[anchor=west] at (6,0.25) {Cached tokens};
+            \fill[black!16] (66,0.02) rectangle (72,0.48);
+            \node[anchor=west] at (72,0.25) {Unused reserved slots};
+        \end{tikzpicture}
+        \caption{Illustrative allocation for two requests of 59 and 109 tokens. Fewer unused slots leave room for more requests. Reserve-max leaves 88 slots empty and paging leaves eight.}
+        \label{fig:reservation}
+    \end{figure}
+
+    We built a block manager, a GPU KV writer, and a CUDA decode attention kernel~\cite{code}. We compare memory waste, concurrent requests, and kernel speed against a contiguous cache. Our kernel handles one query token per request. The Qwen benchmark uses Hugging Face Transformers~\cite{transformers} for prefill and the rest of the model forward pass.
+
+    \section{Algorithms and Implementation Details}
+
+    \subsection{Block manager (CPU)}
+    The KV pool contains $N$ blocks of $B$ token slots each. We use $B=16$ by default. \code{add_request} takes a block from the free queue. \code{append_token} fills the next slot in the last block and takes a new block when it is full. A partially filled last block leaves at most $B-1$ slots empty in a nonempty request. Requests can finish in any order. \code{free_request} releases the finished request's blocks. A block goes back to the free queue once all requests sharing it are done with it. The block manager can also share full prefix blocks using a hash index inspired by vLLM~\cite{vllm-prefix}.
+
+    Each request has a block table that lists its physical block IDs in logical order. Token $t$ is at offset $t\bmod B$ in the block at index $\lfloor t/B\rfloor$ in that table. For example, with block table $[3,0]$ and $B=16$, token 18 goes to offset 2 in physical block 0.
+
+    \subsection{KV writer (GPU)}
+    The $K$ and $V$ pools are separate GPU allocations, each with layout \code{[slots][heads][head_dim]} and $NB$ token slots. \code{write_kv_gpu} launches one CUDA block per request and copies that token's $K$ and $V$ to the physical slot returned by the block manager.
+
+    \subsection{Paged attention kernel (GPU)}
+    The kernel launches one CUDA block of 128 threads per head and request. The contiguous \code{attention_gpu} and \code{paged_attention_gpu} kernels compute the same attention operation with different KV addressing.
+    \begin{enumerate}
+        \item Each thread computes scores for its strided set of tokens and tracks its local maximum.
+        \item A shared-memory reduction finds the maximum across all tokens. Threads exponentiate the scores after subtracting that maximum.
+        \item A second reduction sums the exponentials. Threads divide by the sum to compute softmax weights.
+        \item Each thread computes assigned output dimensions as weighted sums of the $V$ rows.
+    \end{enumerate}
+
+    \subsection{Testing}
+    We test both CUDA kernels against \code{attention_cpu} and unit-test the block manager and KV writer. The CPU comparison caught an output indexing bug. Running \code{compute-sanitizer --tool racecheck} caught a missing softmax barrier.
+
+    \section{Experimental Results}
+
+    \subsection{Memory and requests served}
+
+    The original CPU serving simulation drives the block manager with 2,000 chat-like requests. Prompt and output lengths follow lognormal distributions with means of 161 and 338 tokens and a 2,048-token context cap. Both policies have 131,072 logical KV slots, enough for 64 maximum-length reservations. Table~\ref{tab:sim} shows the average and peak number of running requests, the percentage of reserved slots left unused, and the simulated steps to finish the workload. In the tables, $\uparrow$ means higher is better and $\downarrow$ means lower is better.
+
+    \begin{table}[!ht]
+        \centering
+        \caption{Serving simulation under the same KV budget}
+        \label{tab:sim}
+        \footnotesize
+        \setlength{\tabcolsep}{3.5pt}
+        \begin{tabular}{lrrrr}
+            \hline
+            Cache & Avg. running $\uparrow$ & Peak $\uparrow$ & Unused $\downarrow$ & Steps $\downarrow$ \\
+            \hline
+            Reserve-max & 55.5 & 64 & 76.2\% & 11,796 \\
+            Paged ($B=16$) & 166.1 & 747 & 1.5\% & 3,943 \\
+            \hline
+        \end{tabular}
+    \end{table}
+
+    Larger blocks waste more space in this workload, reaching 6.1\% at 64 tokens and 36\% at 512. Smaller blocks can cost more in the kernel. Blocks of 16--32 tokens balanced these costs in our tests.
+
+    A second CPU simulation measured the smallest KV budget at which no requests remained queued after any tick. This run sent 64 requests in bursts of four every eight ticks, with 32 output tokens each. Uniform prompts had 256 tokens and mixed prompts had equal counts of lengths 32, 96, 384, and 512. With a 544-token reservation, paging cut the queue-free budget by 41.5\% in the mixed workload. With a tighter 288-token reservation for the uniform workload, it saved 2.8\% (Fig.~\ref{fig:queue-free}).
+
+    \begin{figure}[!ht]
+        \centering
+% Thresholds from build-report/capacity-summary.json, at 192 KiB per KV slot.
+        \begin{tikzpicture}[x=0.00305cm,y=0.43cm,font=\footnotesize]
+            \foreach \budget in {0,400,800,1200,1600} {
+                \draw[black!20] (\budget,0) -- (\budget,5.4);
+                \node[anchor=north,inner sep=1.5pt] at (\budget,0) {\budget};
+            }
+            \foreach \row/\workload/\ceiling/\reserved/\paged in
+                {4.5/Uniform/544/1632/840,2.8/Mixed/544/1632/954,1.1/Uniform/288/864/840} {
+                \node[anchor=east,align=right] at (-24,\row) {\workload\\\ceiling{} slots};
+                \fill[black!25] (0,\row+0.05) rectangle (\reserved,\row+0.63);
+                \fill[black!75] (0,\row-0.63) rectangle (\paged,\row-0.05);
+                \node[anchor=west,inner sep=2pt] at (\reserved,\row+0.34) {\reserved};
+                \node[anchor=west,inner sep=2pt] at (\paged,\row-0.34) {\paged};
+            }
+            \draw[black!40] (0,0) -- (1650,0);
+            \node at (800,-1.32) {KV budget (MiB, lower is better)};
+            \fill[black!25] (0,5.78) rectangle (75,6.2);
+            \node[anchor=west] at (75,5.99) {Reserve-max};
+            \fill[black!75] (740,5.78) rectangle (815,6.2);
+            \node[anchor=west] at (815,5.99) {Paged (16 tokens)};
+        \end{tikzpicture}
+        \caption{Minimum simulated queue-free budget using 192 KiB per KV slot for FP32 Qwen1.5-0.5B. Row labels give the workload and slots reserved per request.}
+        \label{fig:queue-free}
+    \end{figure}
+
+    \subsection{Kernel speed}
+    The primary GPU experiments ran on an NVIDIA RTX PRO 6000 Blackwell Workstation Edition. The kernel sweep used CUDA 13.4 and FP32 with 32 heads of dimension 128. After warmup, each point is the median of 25 CUDA-event samples of ten launches. Table~\ref{tab:kernel} compares the GPUs at the same batch size and context length, with 16-token blocks for paging. The earlier FP32 laptop run used CUDA 13.2 on WSL2 and reported 25 timed trials per case.
+
+    \begin{table}[!ht]
+        \centering
+        \caption{Decode attention at batch 32 and context 2,048}
+        \label{tab:kernel}
+        \scriptsize
+        \setlength{\tabcolsep}{5pt}
+        \renewcommand{\arraystretch}{1.16}
+        \begin{tabular}{@{}lrr@{\hspace{1.7em}}rr@{}}
+            \hline
+            & \multicolumn{2}{c}{RTX PRO 6000} & \multicolumn{2}{c}{RTX 5070 Ti Laptop} \\
+            \cline{2-3}\cline{4-5}
+            Kernel & ms $\downarrow$ & GB/s $\uparrow$ & ms $\downarrow$ & GB/s $\uparrow$ \\
+            \hline
+            Contiguous & 2.445 & 878 & 7.17 & 300 \\
+            Paged, ordered & 2.506 & 857 & 7.28 & 295 \\
+            Paged, shuffled & 2.786 & 771 & 7.70 & 279 \\
+            \hline
+        \end{tabular}
+    \end{table}
+
+    Effective bandwidth uses the logical bytes of valid keys and values. At batch 16 over contexts of 128 to 8,192 tokens, shuffled 16-token blocks added 9.1--13.0\% to workstation kernel time. The earlier laptop sweep reported 3.5--9.4\% overhead over the same context range.
+
+    At batch 32 and context length 2,048 on the workstation, ordered blocks of 8--64 tokens added 2.4--2.7\% to kernel time. With shuffled blocks, overhead was 20.7\% at one token, 13.9\% at 16 tokens, 8.7\% at 64 tokens, and 2.8\% at 128 tokens (Fig.~\ref{fig:page-size}). The laptop's one-token case took 8.82 ms, or 23\% above its contiguous baseline. The laptop run also reported a 5.08 ms stream-read reference (423 GB/s). Larger blocks left more unused slots in the serving simulation.
+
+    \begin{figure}[!ht]
+        \centering
+% Derived from median CUDA-event times in build-report-hardware/kernel-comparison.csv.
+        \begin{tikzpicture}
+            \begin{axis}[
+                width=0.97\columnwidth,height=3.8cm,
+                xmode=log,log basis x=2,xmin=0.8,xmax=160,
+                xtick={1,8,16,32,64,128},xticklabels={1,8,16,32,64,128},minor x tick num=0,
+                ymin=-1,ymax=24,ytick={0,6,12,18,24},
+                xlabel={Block size (tokens)},ylabel={Overhead (\%)},
+                tick label style={font=\scriptsize},label style={font=\scriptsize},
+                axis x line*=bottom,axis y line*=left,ymajorgrids,grid style={black!16},
+                legend columns=2,
+                legend style={at={(0.5,1.04)},anchor=south,draw=none,font=\scriptsize,column sep=0.7em},
+            ]
+                \addplot[black,line width=0.7pt,mark=square*,mark size=1.7pt] coordinates {(8,2.42) (16,2.48) (32,2.75) (64,2.58)};
+                \addlegendentry{Ordered}
+                \addplot[black,line width=0.7pt,dashed,mark=triangle*,mark size=1.7pt] coordinates {(1,20.74) (8,14.28) (16,13.93) (32,11.22) (64,8.68) (128,2.79)};
+                \addlegendentry{Shuffled}
+            \end{axis}
+        \end{tikzpicture}
+        \caption{RTX PRO 6000 kernel overhead relative to the 2.445 ms contiguous baseline. Lower is better.}
+        \label{fig:page-size}
+    \end{figure}
+
+    On the same workstation, we replayed four block tables from the serving simulator with synthetic FP32 inputs. Each replay kept the inputs and occupied block IDs fixed while changing their order. Kernel times for the allocator's layouts were within 0.9\% of sorted layouts and 5.5--12.4\% above the contiguous baseline. The longest context in each snapshot was 529--531 tokens. Each replay time is the median of seven ten-launch samples.
+
+    \subsection{Correctness on a real model}
+    We replayed queries, keys, and values from layer 5 of Qwen1.5-0.5B~\cite{qwen,qwen-paper}, in FP32 with 16 heads of dimension 64, for prompts of 59 and 109 tokens. Both CUDA kernels matched the Transformers attention output to within $1.49\times 10^{-8}$ maximum absolute error (Table~\ref{tab:qwen-replay}). Both Qwen experiments used Transformers 5.22.2 on an RTX PRO 6000 Blackwell workstation GPU.
+
+    \begin{table}[!ht]
+        \centering
+        \caption{Qwen1.5-0.5B layer 5 attention replay}
+        \label{tab:qwen-replay}
+        \footnotesize
+        \begin{tabular}{lrr}
+            \hline
+            Metric & Contiguous & Paged ($B=16$) \\
+            \hline
+            Time per launch ($\mu$s) $\downarrow$ & 10.35 & 11.81 \\
+            Max. absolute output error $\downarrow$ & $1.49\times10^{-8}$ & $1.49\times10^{-8}$ \\
+            \hline
+        \end{tabular}
+    \end{table}
+
+    \newpage % Keep the generation setup and results together.
+    \subsection{Qwen generation at a fixed KV budget}
+
+    We submitted 32 requests together, repeating prompt lengths of 64, 128, 256, and 512 tokens and generating 32 tokens per request. Both FP32 paths used the same prompt prefill and model weights. Each received 4,352 KV slots (816 MiB across model layers). Reserve-max set aside 544 slots per request and ran four batches of eight. Paging used 16-token blocks and ran two batches of 16. Both paths admitted requests in arrival order and completed a batch before admitting the next one.
+
+    \begin{table}[!ht]
+        \centering
+        \caption{Qwen generation with the same KV budget}
+        \label{tab:qwen-generation}
+        \footnotesize
+        \begin{tabular}{lrr}
+            \hline
+            Metric & Contiguous & Paged ($B=16$) \\
+            \hline
+            Requests per batch & 8 & 16 \\
+            Output tokens/s $\uparrow$ & 1,052 & 1,559 \\
+            p95 time to first token (ms) $\downarrow$ & 786.2 & 462.4 \\
+            \hline
+        \end{tabular}
+    \end{table}
+
+    Table~\ref{tab:qwen-generation} reports medians over 15 timed trials. The throughput includes prefill. For time to first token, we take the median of the per-trial p95 values, including queueing and prefill. Both paths emitted identical token IDs. In a separate run with the same eight requests in both layouts, decode-only throughput was similar (1,429 vs.\ 1,444 tokens/s), and both matched the greedy tokens from Transformers.
+
+    Rerun commands for the workstation kernel sweep, queue-free capacity sweep, and Qwen experiments are in \code{bench/report}~\cite{code}.
+
+    \newpage
+    \section{Contributions of Each Team Member}
+    \begin{itemize}
+        \item \textbf{Arjun Sahlot} implemented and parallelized the paged and contiguous CUDA attention kernels, wrote the CPU reference and its tests, and built the initial kernel benchmarks.
+        \item \textbf{James Ding} led the block manager design and development, implemented the paged KV writer and its tests, and developed the Qwen harness, serving simulator, follow-up benchmarks, and trace visualizer.
+        \item \textbf{Geet Gambhir} implemented the original KV block manager and wrote its initial unit tests. Also created a serving simulator to test the workload on Mac/non NVIDIA-GPU based systems.
+    \end{itemize}
+
+    \section{Conclusion and Future Work}
+
+    Paging reduced unused KV reservations and fit more concurrent requests in the simulation. On the fixed Qwen backlog, the larger batches increased output throughput at the same KV budget. The CUDA measurements show that block placement and block size affect the kernel cost of paging. Future work includes splitting long contexts across CUDA blocks, supporting FP16, and using shared prefix blocks during model prefill.
+
+    \section*{AI Assistance}
+
+    We used frontier AI models for implementation assistance, debugging, benchmarking, and report editing. Students implemented everything beyond the above.
+
+    \begin{thebibliography}{1}
+        \bibitem{vllm}
+        W.~Kwon \emph{et al.}, \textquotedblleft Efficient memory management for large language model serving with PagedAttention,\textquotedblright{} in \emph{Proc. SOSP}, 2023, pp.~611--626. \url{https://doi.org/10.1145/3600006.3613165}
+
+        \bibitem{code}
+        A.~Sahlot, J.~Ding, and G.~Gambhir, \textquotedblleft PagedAttention for LLM inference,\textquotedblright{} project repository. \url{https://github.com/twangodev/paged-attention}
+
+        \bibitem{transformers}
+        T.~Wolf \emph{et al.}, \textquotedblleft Transformers: State-of-the-art natural language processing,\textquotedblright{} in \emph{Proc. EMNLP: System Demonstrations}, 2020, pp.~38--45. \url{https://aclanthology.org/2020.emnlp-demos.6/}
+
+        \bibitem{vllm-prefix}
+        vLLM, \textquotedblleft Automatic prefix caching,\textquotedblright{} design documentation. \url{https://docs.vllm.ai/en/stable/design/prefix_caching/}
+
+        \bibitem{qwen}
+        Qwen Team, \textquotedblleft Qwen1.5-0.5B,\textquotedblright{} model card. \url{https://huggingface.co/Qwen/Qwen1.5-0.5B}
+
+        \bibitem{qwen-paper}
+        J.~Bai \emph{et al.}, \textquotedblleft Qwen technical report,\textquotedblright{} arXiv:2309.16609, 2023. \url{https://arxiv.org/abs/2309.16609}
+    \end{thebibliography}
+
+\end{document}
