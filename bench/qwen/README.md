@@ -33,3 +33,5 @@ build/qwen-venv/bin/python -B bench/qwen/generate.py --verify
 Transformers runs the prompt and selects the first output token. The project's block manager and CUDA kernels handle KV writes and attention in every layer from the second output token onward. With `--verify`, the runner checks the logits and greedy token IDs against stock Transformers with its KV cache.
 
 The default uses the 59-token replay prompt, 16-token pages, and up to 32 new tokens. Use `--prompt`, `--block-size`, and `--max-new-tokens` to change those settings. The continuation streams to stdout and the run summary goes to stderr.
+
+For multiple requests and visualization, use the [batched workload runner](../workloads/README.md).

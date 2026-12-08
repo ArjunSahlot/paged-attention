@@ -23,13 +23,15 @@ cmake -B build && cmake --build build
 
 The [Qwen1.5 benchmarks](bench/qwen/README.md) compare the CUDA kernels against Transformers and stream real continuations using paged attention during decode.
 
+Run [batched serving workloads](bench/workloads/README.md) to record real Qwen or simulated allocation traces. The [cache viewer](visualizer/README.md) replays those traces and compares page usage side by side.
+
 ## layout
 
 ```
 src/            one header + source per piece 
 tests/          test_<piece>, gpu pieces checked against attention_cpu
 bench/          kernel benchmarks + plots
-visualizer/     browser visualizer (stretch)
+visualizer/     browser cache trace viewer
 ```
 
 ## checklist
@@ -45,11 +47,11 @@ visualizer/     browser visualizer (stretch)
   - [ ] plots: ms + gb/s vs block size, users served + % wasted vs block size
 - [ ] 6. slides + report
 - [ ] stretch: faster kernel (close to parity with vllm?)
-- [ ] stretch: side-by-side memory map visualizer (browser)
-- [ ] stretch: real small model (qwen2.5-0.5b / tinyllama / qwen3-0.6b?) in pytorch, calls our kernel via torch extension
+- [x] stretch: side-by-side memory trace viewer (browser)
+- [x] stretch: Qwen1.5-0.5B batched generation with the paged CUDA kernel
 
 ## demo
 
 - lvl 1: paged attention performance improvement charts, benchmark results, etc.
-- lvl 2: live side-by-side memory map, reserve-max vs paged. users served, % wasted, waiting line
-- lvl 3: same viz, but real chats typing out from a real model (need to integrate our attention code with pytorch)
+- lvl 2: play back paged and reserve-max memory maps, including request state and unused slots
+- lvl 3: record batched Qwen generation on a GPU and replay the generated text and page allocations together
