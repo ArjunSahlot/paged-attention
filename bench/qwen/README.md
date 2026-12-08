@@ -1,4 +1,4 @@
-# Qwen1.5 attention replay
+# Qwen1.5 attention replay and generation
 
 Replay the final query of two Qwen1.5-0.5B prompts through the contiguous and paged CUDA kernels. Transformers runs the full prompts in FP32 and supplies the rotated query and keys, the values, and the attention output before projection. The replays check both kernels against that output. The default case uses layer index 5, prompt lengths 59 and 109, and interleaved 16-token pages.
 
@@ -21,3 +21,15 @@ The first run downloads the base checkpoint and tokenizer at revision `8f445e362
 The JSON report records the model source, GPU, software versions, and CUDA library hash. It gives the maximum absolute error against Transformers, per-trial timings, and median microseconds per launch for each kernel. Both comparisons must pass before the timed trials run. CUDA events measure warmed attention launches after both KV layouts have been populated. Model execution, KV writes, and correctness checks happen outside the timed region.
 
 Use `--block-size` to repeat the workload with different pages, or `--trials` and `--launches` to set the timing sample size. The replay measures one layer's attention for two queries.
+
+## Generate a continuation
+
+Use the same build and Python environment to run single-request greedy generation in FP32.
+
+```sh
+build/qwen-venv/bin/python -B bench/qwen/generate.py --verify
+```
+
+Transformers runs the prompt and selects the first output token. The project's block manager and CUDA kernels handle KV writes and attention in every layer from the second output token onward. With `--verify`, the runner checks the logits and greedy token IDs against stock Transformers with its KV cache.
+
+The default uses the 59-token replay prompt, 16-token pages, and up to 32 new tokens. Use `--prompt`, `--block-size`, and `--max-new-tokens` to change those settings. The continuation streams to stdout and the run summary goes to stderr.

@@ -19,9 +19,9 @@ cmake -B build && cmake --build build
 ./build/test_attention_cpu && ./build/test_attention_gpu
 ```
 
-## qwen attention benchmark
+## qwen attention benchmark and demo
 
-The [Qwen1.5 replay](bench/qwen/README.md) compares the CUDA kernels against Transformers using attention tensors captured from a real model.
+The [Qwen1.5 benchmarks](bench/qwen/README.md) compare the CUDA kernels against Transformers and stream real continuations using paged attention during decode.
 
 ## layout
 

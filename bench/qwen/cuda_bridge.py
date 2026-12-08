@@ -1,4 +1,5 @@
 import ctypes
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -94,3 +95,60 @@ class CudaReplayBridge:
         status = self._attention(ctypes.byref(args), launches, ctypes.byref(elapsed_ms))
         self._check(status, "Replaying attention")
         return elapsed_ms.value
+
+
+class CudaDecodeBridge(CudaReplayBridge):
+    """Enqueues live decode operations on the same default stream as PyTorch."""
+
+    def __init__(self, library_path: Path):
+        super().__init__(library_path)
+        self._write_kv = self._bind("qwen_decode_write_kv", _KV_WRITE_ARGS)
+        self._decode = self._bind("qwen_decode_attention", [ctypes.POINTER(_AttentionArgs)])
+        self._create_request = self._bind("qwen_decode_create_request", [ctypes.c_int, ctypes.c_int], ctypes.c_void_p)
+        self._destroy_request = self._bind("qwen_decode_destroy_request", [ctypes.c_void_p], None)
+        self._append_token = self._bind("qwen_decode_append_token", [ctypes.c_void_p])
+        self._sequence_length = self._bind("qwen_decode_sequence_length", [ctypes.c_void_p])
+        self._copy_block_table = self._bind(
+            "qwen_decode_copy_block_table", [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.c_int]
+        )
+
+    @contextmanager
+    def request(self, num_blocks: int, block_size: int):
+        handle = self._create_request(num_blocks, block_size)
+        if not handle:
+            raise RuntimeError("BlockManager could not create a decode request")
+        try:
+            yield _DecodeRequest(self, handle, num_blocks)
+        finally:
+            self._destroy_request(handle)
+
+    def decode(self, query, lengths, cache, sequence_length):
+        output = torch.empty_like(query)
+        args = _AttentionArgs.from_tensors(query, lengths, cache, output, sequence_length)
+        self._check(self._decode(ctypes.byref(args)), "Launching paged decode attention")
+        return output
+
+
+class _DecodeRequest:
+    def __init__(self, bridge: CudaDecodeBridge, handle: int, num_blocks: int):
+        self._bridge = bridge
+        self._handle = handle
+        self._blocks = (ctypes.c_int * num_blocks)()
+
+    def append_token(self) -> int:
+        slot = self._bridge._append_token(self._handle)
+        if slot < 0:
+            raise RuntimeError("BlockManager could not append a decode token")
+        return slot
+
+    def sequence_length(self) -> int:
+        length = self._bridge._sequence_length(self._handle)
+        if length < 0:
+            raise RuntimeError("BlockManager could not read the decode sequence length")
+        return length
+
+    def block_table(self) -> list[int]:
+        count = self._bridge._copy_block_table(self._handle, self._blocks, len(self._blocks))
+        if count < 0:
+            raise RuntimeError("BlockManager could not read the decode block table")
+        return self._blocks[:count]

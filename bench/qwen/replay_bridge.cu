@@ -95,13 +95,25 @@ extern "C" int qwen_replay_attention(const QwenReplayAttention *input, int launc
     return measure_attention(*input, launches, *milliseconds_per_launch);
 }
 
-extern "C" int qwen_replay_write_kv(const float *keys, const float *values, const int *slots, float *key_pool,
-                                   float *value_pool, int num_tokens, int num_heads, int head_dim) {
+extern "C" int qwen_decode_attention(const QwenReplayAttention *input) noexcept {
+    if (input == nullptr || input->block_tables == nullptr || !valid_attention(*input)) {
+        return cudaErrorInvalidValue;
+    }
+    return enqueue_attention(*input, 1);
+}
+
+extern "C" int qwen_decode_write_kv(const float *keys, const float *values, const int *slots, float *key_pool,
+                                   float *value_pool, int num_tokens, int num_heads, int head_dim) noexcept {
     if (!keys || !values || !slots || !key_pool || !value_pool || num_tokens <= 0 || num_heads <= 0 || head_dim <= 0) {
         return cudaErrorInvalidValue;
     }
     write_kv_gpu(keys, values, slots, key_pool, value_pool, num_tokens, num_heads, head_dim);
-    const auto status = cudaGetLastError();
+    return cudaGetLastError();
+}
+
+extern "C" int qwen_replay_write_kv(const float *keys, const float *values, const int *slots, float *key_pool,
+                                   float *value_pool, int num_tokens, int num_heads, int head_dim) {
+    const int status = qwen_decode_write_kv(keys, values, slots, key_pool, value_pool, num_tokens, num_heads, head_dim);
     return status == cudaSuccess ? cudaStreamSynchronize(nullptr) : status;
 }
 
